@@ -1,0 +1,614 @@
+import torch
+import torch.nn as nn
+
+import random
+import numpy as np
+
+import itertools
+from torch.utils.data import IterableDataset
+
+def biased_parity(n, k, n_samples, p=0.1, seed=42):
+    'Data generation'
+
+    random.seed(seed)
+    samples = torch.Tensor([[random.choices([-1, 1], weights=[1-p, p])[0] for j in range(n)] for i in range(n_samples)])
+    targets = torch.prod(samples[:, :k], dim=1) # parity hidden in first k bits
+
+    return samples, targets
+
+def parity(n, k, n_samples, seed=42):
+    'Data generation'
+
+    random.seed(seed)
+    samples = torch.Tensor([[random.choice([-1, 1]) for j in range(n)] for i in range(n_samples)])
+    targets = torch.prod(samples[:, :k], dim=1) # parity hidden in first k bits
+
+    return samples, targets
+
+def staircase_to_parity(n, k, n_samples, stage=2, curriculum_type='left', seed=42):
+    'Data generation'
+
+    random.seed(seed)
+    samples = torch.Tensor([[random.choice([-1, 1]) for j in range(n)] for i in range(n_samples)])
+    targets = torch.prod(samples[:, :k], dim=1)
+    if curriculum_type == 'left': 
+        for j in range(stage, k):
+            targets += torch.prod(samples[:, :j], dim=1)
+    elif curriculum_type == 'right':
+        for j in range(1, k - stage + 1):
+            targets += torch.prod(samples[:, :j], dim=1)
+    elif curriculum_type == 'none':
+        pass
+
+    return samples, targets
+
+def cot_parity(n, k, n_samples, stage=1, curriculum_type='none', seed=42) -> torch.Tensor:
+    """
+    Data generation for parity function with intermediate, chain of thought, targets.
+    In particular, the first n bits of the target z[0:n] are the sample. For the next k // 2 bits,
+    we have z[n+1] = x[0] * x[1], z[n+2] = x[2] * x[3], ..., z[n+k] = x[k-2] * x[k-1]. Finally,
+    the last bit z[n+k+1] is the parity of the first k bits. If the curriculum type is 'none', then this
+    is the output. If the curriculum type is 'left', then we remove the first stage bits from the z[n:n+k]
+    additional bits. If the curriculum type is 'right', then we remove the last stage bits from the z[n:n+k]
+    additional bits.
+    """
+
+    # Set seeds for reproducibility
+    random.seed(seed)
+    torch.manual_seed(seed)
+
+    samples = torch.tensor([[random.choice([-1, 1]) for _ in range(n)] for _ in range(n_samples)], dtype=torch.float)
+    parity = torch.prod(samples[:, :k], dim=1, keepdim=True)
+    
+    intermediate = []
+    for j in range(k // 2):
+        prod = (samples[:, 2*j] * samples[:, 2*j+1]).view(-1, 1)
+        intermediate.append(prod)
+    if intermediate:
+        intermediate = torch.cat(intermediate, dim=1)
+    else:
+        # If k < 2, there are no intermediate products
+        intermediate = torch.empty(n_samples, 0)
+    
+    if curriculum_type == 'left':
+        intermediate = intermediate[:, stage-1:]  # Remove first `stage` bits
+    elif curriculum_type == 'right':
+        intermediate = intermediate[:, :(k // 2)-stage+1]  # Remove last `stage` bits
+    
+    final_samples = torch.cat((samples, intermediate, parity), dim=1)
+    return final_samples
+
+def cot_sparse_parity(n, k, n_samples, stage=1, curriculum_type='none', seed=None) -> torch.Tensor:
+    """
+    Generates parity data with chain-of-thought (cot) intermediate tokens.
+    
+    For each sample:
+      - The first n tokens are the base sample (each token is -1 or 1).
+      - The next k//2 tokens are intermediate, pairwise products: e.g. x[0]*x[1], x[2]*x[3], ...
+      - The final token is the parity (product of the first k tokens).
+    
+    If curriculum_type is 'left' or 'right', then some intermediate tokens are removed.
+    
+    When seed is None, fresh random data is produced.
+    """
+    if seed is not None:
+        random.seed(seed)
+        torch.manual_seed(seed)
+        
+    # Generate sample bits: shape [n_samples, n]
+    samples = torch.tensor(
+        [[random.choice([-1, 1]) for _ in range(n)] for _ in range(n_samples)],
+        dtype=torch.float
+    )
+    # Compute parity as product over the first k bits (per row)
+    parity = torch.prod(samples[:, :k], dim=1, keepdim=True)
+    
+    # Compute intermediate tokens: pairwise products of the first k bits.
+    intermediate = []
+    for j in range(k // 2):
+        prod = (samples[:, 2*j] * samples[:, 2*j+1]).view(-1, 1)
+        intermediate.append(prod)
+    if intermediate:
+        intermediate = torch.cat(intermediate, dim=1)
+    else:
+        intermediate = torch.empty(n_samples, 0)
+        
+    if curriculum_type == 'left':
+        intermediate = intermediate[:, stage-1:]  # Remove the first `stage` tokens.
+    elif curriculum_type == 'right':
+        intermediate = intermediate[:, :(k // 2)-stage+1]  # Remove the last `stage` tokens.
+    
+    # Concatenate sample, intermediate tokens, and parity.
+    final_samples = torch.cat((samples, intermediate, parity), dim=1)
+    return final_samples
+
+def cot_full_parity(n, n_samples, stage=1, curriculum_type='none', seed=42) -> torch.Tensor:
+    # Set seeds for reproducibility if provided.
+    if seed is not None:
+        random.seed(seed)
+        torch.manual_seed(seed)
+
+    # Generate input symbols as a tensor of shape [n_samples, n] with values in {0, 1}
+    # (Using random.choice on [0, 1])
+    symbols = torch.tensor([[random.choice([0, 1]) for _ in range(n)] for _ in range(n_samples)], dtype=torch.long)
+
+    # Compute state sequence for each sample.
+    # The automaton starts in state 0.
+    state_sequences = []
+    for sample in symbols:
+        states = []
+        current_state = 0
+        for s in sample.tolist():
+            # Determine next state based on current state and symbol.
+            if s == 1:
+                # From state 0: 0 -> 1; from state 1: 1 -> 0.
+                current_state = 1 - current_state
+            # If s == 0, the state remains unchanged.
+            states.append(current_state)
+        state_sequences.append(states)
+
+    # Convert the list of state sequences to a tensor: shape [n_samples, n]
+    states_tensor = torch.tensor(state_sequences, dtype=torch.long)
+    states_tensor = states_tensor + 2
+
+    # Apply curriculum modifications if requested.
+    # Remove tokens from the state sequence.
+    if curriculum_type == 'left':
+        # Remove the first (stage-1) tokens.
+        states_tensor = states_tensor[:, stage-1:]
+    elif curriculum_type == 'right':
+        # Remove the last (stage-1) tokens
+        states_tensor = torch.cat([
+                states_tensor[:, :-(stage)],  # up to the final stage tokens
+                states_tensor[:, -1:]         # re-add the last token
+            ], dim=1)
+    # For curriculum_type == 'none', leave the state sequence unchanged.
+
+    # Concatenate the symbols with the (possibly modified) state sequence along dim=1.
+    final_samples = torch.cat((symbols, states_tensor), dim=1)
+    return final_samples
+
+# ------------------------------------------------------------
+# IterableDataset that yields all sliding windows from fresh full sequences
+# ------------------------------------------------------------
+class FreshSlidingWindowDataset(IterableDataset):
+    """
+    Each time its iterator is invoked, this dataset:
+      1. Generates a fresh full sequence (using cot_parity with n_samples=1).
+      2. Remaps the tokens from [-1, 1] to [0, 1] (so that they match a vocabulary of size 2).
+      3. Yields ALL sliding windows (of length n) along with their one-token shifted targets.
+    """
+    def __init__(self, n, k=42, stage=1, curriculum_type='none', type='sparse_parity'):
+        self.n = n      # Desired window (context) length for the transformer.
+        self.k = k
+        self.stage = stage
+        self.curriculum_type = curriculum_type
+        self.type = type
+    
+    def set_stage(self, stage):
+        """Set a parameter that will be read inside __iter__."""
+        self.stage = stage
+
+    def __iter__(self):
+        # In an infinite loop, generate a new full sequence and yield all sliding windows.
+        while True:
+            # Generate 1 fresh full sequence (n_samples=1).
+            if self.type == 'full_parity':
+                full_seq = cot_full_parity(self.n, n_samples=1, stage=self.stage, 
+                                           curriculum_type=self.curriculum_type, seed=None)
+            else:
+                # Use cot_sparse_parity for the sparse parity case.
+                full_seq = cot_sparse_parity(self.n, self.k, n_samples=1, stage=self.stage, 
+                                    curriculum_type=self.curriculum_type, seed=None)
+            # Remove the batch dimension.
+            full_seq = full_seq.squeeze(0)
+            # print(full_seq)
+            # Remap tokens: (-1, 1) -> (0, 1)
+            # full_seq = ((full_seq + 1) // 2).long()
+            L = full_seq.size(0)
+            # Yield all sliding windows of length n and shifted target by 1.
+            for i in range(L - self.n):
+                # x is the window [i, ..., i + n - 1]
+                x = full_seq[i : i + self.n]
+                # y is the next tokens [i+1, ..., i + n]
+                y = full_seq[i + 1 : i + self.n + 1].clone()  # clone so we can modify
+
+                # For full_parity, the first n indices (0..n-1) are random bits,
+                # and the next n indices (n..2n-1) are states.
+                # We only want to compute loss on the last token of the window,
+                # so we set the rest of the values to -1.
+                y[0:-1] = -1
+
+                yield x, y
+
+def fourier_coefficients(f, n, inputs=None, device='cpu', max_order=3):
+    # Generate all possible inputs in {-1, +1}^n
+    # inputs = torch.Tensor([[random.choice([-1, 1]) for j in range(n)] for i in range(min(2**n, 2**15))])
+    if inputs is None:
+        inputs = torch.Tensor(list(itertools.product([-1, 1], repeat=n)))
+    
+    # Initialize dictionary to store Fourier coefficients
+    coeffs = {}
+    
+    with torch.no_grad():
+        # Precompute the function values
+        values = f(inputs.to(device))
+        # Loop over all subsets S of {1, ..., n}
+        for order in range(max_order + 1):
+            for subset in itertools.combinations(range(n), order):
+                if subset and subset[0] == 0 and all(subset[i] + 1 == subset[i + 1] for i in range(len(subset) - 1)):
+                    # Compute the parity basis function χ_S(x)
+                    chi_S = torch.prod(inputs[:, subset], dim=1) # we can compute this more efficiently
+
+                    # Compute the Fourier coefficient
+                    coeffs[tuple(subset)] = abs(torch.mean(chi_S.to(device).squeeze_() * values.to(device).squeeze_()).item())
+                    break
+    
+    return coeffs
+
+@torch.no_grad()
+def get_sensitivity(predict_fn, inputs, argmax: bool = True):
+    """Get sensitivity of predict_fn on inputs.
+
+    Returns normalized value in [0, 1], where 0 means no sensitivity, and 1 means sensitivity of n_features.
+
+    Args:
+        predict_fn: Function to evaluate.
+        inputs: Boolean tensor of shape [n_samples, n_features]
+        argmax: Reduce output of model_fn on the final axis by taking argmax (for logits).
+    """
+    _, n_features = inputs.size()
+    index = torch.arange(n_features)
+    n_flipped = 0
+    n_total = 0
+    for sample in inputs:
+        source = predict_fn(sample)
+        batch = sample.repeat(n_features, 1)
+        batch[index, index] = -batch[index, index]
+        neighbors = predict_fn(batch)
+        if argmax:
+            source = source.sign()
+            neighbors = neighbors.sign()
+        n_flipped += (neighbors != source).sum().item()
+        n_total += len(neighbors)
+    return n_flipped / n_total
+
+def sensitivity_calc(data, model, mask_idx, device='cuda', args=None):
+    model.eval()
+
+    if (mask_idx is not None):
+        # create mask
+        idx = torch.LongTensor([mask_idx for _ in range(data.shape[1])])
+        mask = torch.zeros(data.shape[1], args.width)
+        mask.scatter_(1, idx, 1.)
+
+        predict_fn = lambda x: model.masked_forward(x, mask.to(device))
+    else:
+        predict_fn = lambda x: model(x)
+
+    return args.n * get_sensitivity(predict_fn, data.to(device))
+
+def mean_and_std_across_seeds(list_stats):
+    array_stats = np.array(list_stats)
+    mean = np.average(array_stats, axis=0)
+    std =  np.std(array_stats, axis=0)
+
+    return mean, std
+
+def acc_calc(dataloader, model, mask_idx=None, device='cpu', args=None, faithfulness=False):
+    model.eval()
+
+    acc, total = 0, 0
+    for id, (x_batch, y_batch) in enumerate(dataloader):
+        x_batch, y_batch = x_batch.to(device), y_batch.to(device)
+        if (mask_idx is not None):
+            # create mask
+            idx = torch.LongTensor([mask_idx for _ in range(len(y_batch))])
+            mask = torch.zeros(len(y_batch), args.width)
+            mask.scatter_(1, idx, 1.)
+
+            pred = model.masked_forward(x_batch, mask.to(device))
+            if (faithfulness):
+                fullmodel_pred = model(x_batch)
+        else:
+            pred = model(x_batch)
+        if (faithfulness):
+            acc += (torch.sign(torch.squeeze(pred)) == torch.sign(torch.squeeze(fullmodel_pred))).sum().item()    
+        else:
+            acc += (torch.sign(torch.squeeze(pred)) == y_batch).sum().item()
+        total += x_batch.shape[0]
+    
+    return acc / total
+
+
+def loss_calc(dataloader, model, loss_fn, device='cuda'):
+    model.eval()
+
+    loss, total = 0, 0
+    for id, (x_batch, y_batch) in enumerate(dataloader):
+        x_batch, y_batch = x_batch.to(device), y_batch.to(device)
+
+        pred = model(x_batch)
+        loss += loss_fn(pred, y_batch).sum().item()
+        total += x_batch.shape[0]
+
+    return loss / total
+
+def circuit_discovery_linear(epoch, saved_model, norms, dataloader, device='cuda', args=None):
+    # Calculate least number of neurons that recovers original (train set) performance with linear search
+
+    values = np.array(norms['feats'][epoch]).argsort()
+    for k in range(1, args.width):
+        idx = values[-k:]
+        masked_acc = acc_calc(dataloader, saved_model, idx, device=device, args=args)
+        full_acc = acc_calc(dataloader, saved_model, device=device, args=args)
+
+        if (masked_acc == full_acc):
+            return k, idx
+    
+    return float('inf'), None # mistake
+    
+    
+def circuit_discovery_binary(epoch, saved_model, norms, dataloader, device='cuda', args=None):
+    # Calculate least number of neurons that recovers original (train set) performance with binary search (assuming that it increases monotonically)
+    
+    left, right = 1, args.width
+    prev_k = -1
+    min_k, min_idx = float('inf'), None
+
+    values = np.array(norms['feats'][epoch]).argsort()
+    while left < right:
+        k = (left + right) // 2
+        if (prev_k == k):
+            break
+
+        idx = values[-k:]
+        masked_acc = acc_calc(dataloader, saved_model, idx, device=device, args=args)
+        full_acc = acc_calc(dataloader, saved_model, device=device, args=args)
+
+        if (masked_acc == full_acc) and (k < min_k):
+            min_k = k
+            min_idx = idx
+        if (masked_acc < full_acc):
+            left = k
+        else:
+            right = k + 1
+
+        prev_k = k
+    
+    return min_k, min_idx
+
+
+# -------------------------------
+# Custom Transformer Encoder Layer
+# -------------------------------
+class CustomTransformerEncoderLayer(nn.Module):
+    def __init__(self, d_model, nhead, dim_feedforward=128, dropout=0.1):
+        super().__init__()
+        self.self_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout)
+        # # Extra MLP inserted immediately after the self-attention sublayer
+        # self.extra_mlp = nn.Sequential(
+        #     nn.Linear(d_model, d_model),
+        #     nn.ReLU(),
+        #     nn.Linear(d_model, d_model)
+        # )
+        # Standard feed-forward network
+        self.linear1 = nn.Linear(d_model, dim_feedforward)
+        self.dropout = nn.Dropout(dropout)
+        self.linear2 = nn.Linear(dim_feedforward, d_model)
+        
+        # Three LayerNorms to normalize after each sublayer
+        self.norm1 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+        self.norm3 = nn.LayerNorm(d_model)
+        
+        # Dropouts for residual connections
+        self.dropout1 = nn.Dropout(dropout)
+        self.dropout2 = nn.Dropout(dropout)
+        self.dropout3 = nn.Dropout(dropout)
+        
+    def forward(self, src, src_mask=None, src_key_padding_mask=None):
+        # Self-attention sublayer
+        attn_output, _ = self.self_attn(src, src, src, attn_mask=src_mask,
+                                          key_padding_mask=src_key_padding_mask)
+        src = src + self.dropout1(attn_output)
+        src = self.norm1(src)
+        
+        # # Extra MLP after attention
+        # extra_output = self.extra_mlp(src)
+        # src = src + self.dropout3(extra_output)
+        # src = self.norm2(src)
+        
+        # Standard feed-forward sublayer
+        ff_output = self.linear2(self.dropout(torch.relu(self.linear1(src))))
+        src = src + self.dropout2(ff_output)
+        src = self.norm3(src)
+        return src
+
+# -------------------------------
+# Transformer model definition using the custom layer
+# -------------------------------
+class TransformerModel(nn.Module):
+    def __init__(self, n, T, transformer_layers, num_heads=1, dim_feedforward=128, dropout=0.1):
+        """
+        Here we fix d_model = seq_len = n + T in order to use one-hot positional embeddings.
+        """
+        super().__init__()
+        self.n = n
+        self.T = T
+        self.seq_len = n + T  # total sequence length
+        self.d_model = self.seq_len  # Enforce d_model = sequence length
+        
+        # Token embedding: map {-1, 1} to indices {0, 1}.
+        self.token_embedding = nn.Embedding(2, self.d_model)
+        
+        # Fixed one-hot positional embeddings.
+        self.positional_embedding = nn.Embedding(self.seq_len, self.d_model)
+        self.positional_embedding.weight.data = torch.eye(self.seq_len)
+        self.positional_embedding.weight.requires_grad = False
+        
+        # Stack of custom transformer layers.
+        self.layers = nn.ModuleList([
+            CustomTransformerEncoderLayer(self.d_model, num_heads, dim_feedforward, dropout)
+            for _ in range(transformer_layers)
+        ])
+        
+        # Output linear layer to produce a scalar prediction per token.
+        self.output_linear = nn.Linear(self.d_model, 1)
+    
+    def forward(self, x):
+        """
+        x: Tensor of shape (batch, seq_length) with values -1 or 1.
+        """
+        batch_size, seq_length = x.size()
+        positions = torch.arange(seq_length, device=x.device).unsqueeze(0).expand(batch_size, seq_length)
+        token_indices = ((x + 1) // 2).long()  # Convert {-1,1} to {0,1}
+        token_emb = self.token_embedding(token_indices)  # (batch, seq_length, d_model)
+        pos_emb = self.positional_embedding(positions)     # (batch, seq_length, d_model)
+        x_emb = token_emb + pos_emb
+        
+        # Transformer expects (seq_length, batch, d_model)
+        x_emb = x_emb.transpose(0, 1)
+        
+        # Create a causal mask to prevent attending to future tokens.
+        mask = torch.triu(torch.ones(seq_length, seq_length, device=x.device) * float('-inf'), diagonal=1)
+        
+        # Pass through the custom transformer layers.
+        for layer in self.layers:
+            x_emb = layer(x_emb, src_mask=mask)
+        
+        x_emb = x_emb.transpose(0, 1)  # (batch, seq_length, d_model)
+        output = self.output_linear(x_emb)  # (batch, seq_length, 1)
+        output = output.squeeze(-1)         # (batch, seq_length)
+        return output
+
+def generate_transformer(model, sample, T):
+    """
+    Given an initial sample (batch, n), autoregressively generate T tokens.
+    The model expects an input sequence (batch, current_length) and returns predictions.
+    """
+    generated = sample
+    for _ in range(T):
+        # Feed the current sequence into the transformer.
+        output = model(generated)
+        # Get the prediction for the last token.
+        # Since the output is continuous, we use sign to decide the token (-1 or 1).
+        last_pred = output[:, -1]
+        next_token = torch.where(last_pred >= 0, torch.tensor(1.0, device=last_pred.device), torch.tensor(-1.0, device=last_pred.device)).unsqueeze(1)
+        generated = torch.cat([generated, next_token], dim=1)
+    return generated
+
+class Iterated_MLP(torch.nn.Module):
+    def __init__(self, input_dim=40, base_width=1000, generation_length=3):
+        super(Iterated_MLP, self).__init__()
+        self.d = input_dim
+        self.linear1 = torch.nn.Linear(input_dim, base_width)
+        self.activation = torch.nn.ReLU()
+        self.linear2 = torch.nn.Linear(base_width, 1, bias=False)
+        self.generation_length = generation_length
+    
+    def forward(self, x):
+        for t in range(self.generation_length):
+            # Run the last d bits through the model.
+            current_input = x[:, -self.d:]
+            out = self.linear1(current_input)
+            out = self.activation(out)
+            out = self.linear2(out)  # shape: (batch_size, 1)
+            x = torch.cat((x, out), dim=1)
+        return x
+
+class FF1(torch.nn.Module):
+    def __init__(self, input_dim=40, width=1000):
+        super(FF1, self).__init__()
+        self.linear1 = torch.nn.Linear(input_dim, width)
+        self.activation = torch.nn.ReLU()
+        self.linear2 = torch.nn.Linear(width, 1, bias=False)
+
+    def forward(self, x):
+        x = self.linear1(x)
+        x = self.activation(x)
+        x = self.linear2(x)
+        return x
+
+    def masked_forward(self, x, mask):
+        x = self.linear1(x)
+        x = self.activation(x)
+        x = x * mask
+        x = self.linear2(x)
+        return x
+
+class MyHingeLoss(torch.nn.Module):
+    def __init__(self):
+        super(MyHingeLoss, self).__init__()
+
+    def forward(self, output, target):
+        hinge_loss = 1 - torch.mul(torch.squeeze(output), torch.squeeze(target))
+        hinge_loss[hinge_loss < 0] = 0
+        return hinge_loss
+
+class ArityFinder:
+    def __init__(self, model, inputs):
+        self.model = model
+        self.inputs = inputs
+        self.predictions = self.predict()
+
+    def predict(self):
+        return self.model(self.inputs).sign()
+    
+    @torch.no_grad()
+    def get_active_inputs(self, key: str = "linear1") -> list:
+        self.linear = self.model.get_submodule(key)
+        arange = torch.arange(self.linear.weight.size(1)).to('cuda')
+        all_active = []
+        for neuron, weights in enumerate(self.linear.weight):
+            self.neuron = neuron
+            self.old_weights = weights.data.clone()
+            self.indices = weights.abs().argsort()
+            n_pruned = self.get_n_pruned(0, len(weights))
+            active = arange[self.indices >= n_pruned]
+            all_active.append(active.tolist())
+
+        return all_active
+
+    @torch.no_grad()
+    def get_arities(self, key: str = "linear1") -> list:
+        self.linear = self.model.get_submodule(key)
+        arities = []
+        for neuron, weights in enumerate(self.linear.weight):
+            self.neuron = neuron
+            self.old_weights = weights.data.clone()
+            self.indices = weights.abs().argsort()
+            n_pruned = self.get_n_pruned(0, len(weights))
+            arities.append(len(weights) - n_pruned)
+        return arities
+
+    def get_n_pruned(self, floor, ceil) -> int:
+        """Get the arity of self.neuron.
+
+        Args:
+            floor: Number we know we can prune.
+            ceil: Number we could possibly prune.
+        
+        # TODO: Could possibly simplify base case.
+        """
+        if floor == ceil:
+            return floor
+        # elif floor == ceil - 1:
+        #     mask = (self.indices >= ceil)
+        #     self.linear.weight.data[self.neuron] *= mask
+        #     predictions = self.predict()
+        #     self.linear.weight.data[self.neuron] = self.old_weights
+        #     if (predictions == self.predictions).all():
+        #         return ceil
+        #     else:
+        #         return floor
+
+        midpoint = (floor + ceil + 1) // 2
+        mask = (self.indices >= midpoint)
+        self.linear.weight.data[self.neuron] *= mask
+        predictions = self.predict()
+        self.linear.weight.data[self.neuron] = self.old_weights
+        if (predictions == self.predictions).all():
+            return self.get_n_pruned(midpoint, ceil)
+        else:
+            return self.get_n_pruned(floor, midpoint - 1)
