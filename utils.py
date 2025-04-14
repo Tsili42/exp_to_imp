@@ -42,41 +42,97 @@ def staircase_to_parity(n, k, n_samples, stage=2, curriculum_type='left', seed=4
 
     return samples, targets
 
-def cot_parity(n, k, n_samples, stage=1, curriculum_type='none', seed=42) -> torch.Tensor:
+def cot_full_Cn(seq_length, n, n_samples=1, 
+                stage=1, curriculum_type='none', 
+                seed=42):
     """
-    Data generation for parity function with intermediate, chain of thought, targets.
-    In particular, the first n bits of the target z[0:n] are the sample. For the next k // 2 bits,
-    we have z[n+1] = x[0] * x[1], z[n+2] = x[2] * x[3], ..., z[n+k] = x[k-2] * x[k-1]. Finally,
-    the last bit z[n+k+1] is the parity of the first k bits. If the curriculum type is 'none', then this
-    is the output. If the curriculum type is 'left', then we remove the first stage bits from the z[n:n+k]
-    additional bits. If the curriculum type is 'right', then we remove the last stage bits from the z[n:n+k]
-    additional bits.
+    Generates data from a Cn automaton that sums input symbols (mod n) sequentially.
+    
+    For each sample:
+      - The first `seq_length` tokens are the input symbols in {0, 1, ..., n-1}.
+      - The next tokens are intermediate states (partial sums mod n) after each symbol.
+      - Depending on the curriculum_type:
+          * 'none': keep only the final state.
+          * 'left': remove the first (stage-1) intermediate states, keep the rest.
+          * 'right': remove the last (stage-1) intermediate states, keep the final one.
+    
+    Args:
+        seq_length (int): Number of input symbols per sample.
+        n (int): Size of the cyclic group Cn. 
+        n_samples (int): Number of samples to generate.
+        stage (int): For 'left' or 'right' curricula, determines how many states to skip.
+        curriculum_type (str): 'none', 'left', 'right'.
+        seed (int or None): Random seed for reproducibility. Set to None to get fresh data every call.
+    
+    Returns:
+        Tensor of shape (n_samples, seq_length + K) 
+        where K is the number of states you keep (at least 1: the final state).
+        Each row: [x_0, x_1, ..., x_{seq_length-1}, s_1, ..., s_K]
+          - x_i in [0, n-1]
+          - s_j in [n, 2n-1] are states
     """
+    if seed is not None:
+        random.seed(seed)
+        torch.manual_seed(seed)
 
-    # Set seeds for reproducibility
-    random.seed(seed)
-    torch.manual_seed(seed)
+    # Step 1: Generate random input symbols
+    #   shape = (n_samples, seq_length), each entry in [0, n-1]
+    inputs = []
+    for _ in range(n_samples):
+        row = [random.randint(0, n-1) for _ in range(seq_length)]
+        inputs.append(row)
+    inputs = torch.tensor(inputs, dtype=torch.long)
 
-    samples = torch.tensor([[random.choice([-1, 1]) for _ in range(n)] for _ in range(n_samples)], dtype=torch.float)
-    parity = torch.prod(samples[:, :k], dim=1, keepdim=True)
-    
-    intermediate = []
-    for j in range(k // 2):
-        prod = (samples[:, 2*j] * samples[:, 2*j+1]).view(-1, 1)
-        intermediate.append(prod)
-    if intermediate:
-        intermediate = torch.cat(intermediate, dim=1)
-    else:
-        # If k < 2, there are no intermediate products
-        intermediate = torch.empty(n_samples, 0)
-    
-    if curriculum_type == 'left':
-        intermediate = intermediate[:, stage-1:]  # Remove first `stage` bits
+    # Step 2: Compute partial sums (states)
+    #   states[i, t] is the state after reading inputs[i, :t+1].
+    #   We'll store the entire path of states, from t=0 to t=seq_length-1,
+    #   so shape (n_samples, seq_length).
+    states = torch.zeros(n_samples, seq_length, dtype=torch.long)
+    for i in range(n_samples):
+        curr_state = 0
+        for t in range(seq_length):
+            x = inputs[i, t].item()
+            curr_state = (curr_state + x) % n
+            states[i, t] = curr_state
+
+    # map states to dinstinct values
+    states = states + n
+
+    # By default, we’d produce all states. Let’s call that full_states = states
+    # Then we apply the chosen curriculum.
+    if curriculum_type == 'none':
+        # Keep only the final state for each row.
+        # shape => (n_samples, 1)
+        states = states[:, -1:].clone()
+
+    elif curriculum_type == 'left':
+        # Remove the first (stage - 1) states, but keep the rest (including final)
+        # We must not exceed the number of states (seq_length).
+        keep_start = max(stage - 1, 0)
+        states = states[:, keep_start:]
+
     elif curriculum_type == 'right':
-        intermediate = intermediate[:, :(k // 2)-stage+1]  # Remove last `stage` bits
-    
-    final_samples = torch.cat((samples, intermediate, parity), dim=1)
-    return final_samples
+        # Keep from 0 up to the last (stage - 1) states removed, but must keep final state
+        # i.e. keep states[:, : seq_length - (stage-1)], then re-append final
+        if stage <= seq_length:
+            # keep states up to (seq_length - stage), then keep the final
+            # (which is states[:, -1])
+            subset = states[:, :seq_length - (stage - 1)]
+            final_state = states[:, -1:].clone()  # shape (n_samples, 1)
+            # So we basically remove the states in the range [seq_length-(stage-1), seq_length-1),
+            # but re-add the last one
+            states = torch.cat([subset, final_state], dim=1)
+        else:
+            # If stage is bigger than seq_length, you'd effectively keep only final
+            states = states[:, -1:].clone()
+
+    else:
+        raise ValueError(f"Unknown curriculum_type={curriculum_type}")
+
+    # Finally, we concatenate the inputs with the (possibly truncated) states
+    data = torch.cat([inputs, states], dim=1)  # shape = (n_samples, seq_length + #states_kept)
+
+    return data
 
 def cot_sparse_parity(n, k, n_samples, stage=1, curriculum_type='none', seed=None) -> torch.Tensor:
     """
@@ -162,7 +218,11 @@ def cot_full_parity(n, n_samples, stage=1, curriculum_type='none', seed=42) -> t
                 states_tensor[:, :-(stage)],  # up to the final stage tokens
                 states_tensor[:, -1:]         # re-add the last token
             ], dim=1)
-    # For curriculum_type == 'none', leave the state sequence unchanged.
+    elif curriculum_type == 'none':
+        # For curriculum_type == 'none', only provide the final state.
+        states_tensor = states_tensor[:, -1:]
+    else:
+        raise ValueError(f"Unknown curriculum type: {curriculum_type}")
 
     # Concatenate the symbols with the (possibly modified) state sequence along dim=1.
     final_samples = torch.cat((symbols, states_tensor), dim=1)
@@ -178,12 +238,12 @@ class FreshSlidingWindowDataset(IterableDataset):
       2. Remaps the tokens from [-1, 1] to [0, 1] (so that they match a vocabulary of size 2).
       3. Yields ALL sliding windows (of length n) along with their one-token shifted targets.
     """
-    def __init__(self, n, k=42, stage=1, curriculum_type='none', type='sparse_parity'):
+    def __init__(self, n, k=42, stage=1, curriculum_type='none', _type='sparse_parity'):
         self.n = n      # Desired window (context) length for the transformer.
         self.k = k
         self.stage = stage
         self.curriculum_type = curriculum_type
-        self.type = type
+        self.type = _type
     
     def set_stage(self, stage):
         """Set a parameter that will be read inside __iter__."""
@@ -196,10 +256,15 @@ class FreshSlidingWindowDataset(IterableDataset):
             if self.type == 'full_parity':
                 full_seq = cot_full_parity(self.n, n_samples=1, stage=self.stage, 
                                            curriculum_type=self.curriculum_type, seed=None)
-            else:
+            elif self.type == 'sparse_parity':
                 # Use cot_sparse_parity for the sparse parity case.
                 full_seq = cot_sparse_parity(self.n, self.k, n_samples=1, stage=self.stage, 
                                     curriculum_type=self.curriculum_type, seed=None)
+            # if self.type == "full_C'n'" parse the number of states
+            elif self.type.startswith('full_C'):
+                states_n = int(self.type[6:])
+                full_seq = cot_full_Cn(self.n, states_n, n_samples=1, stage=self.stage, 
+                                       curriculum_type=self.curriculum_type, seed=None)
             # Remove the batch dimension.
             full_seq = full_seq.squeeze(0)
             # print(full_seq)

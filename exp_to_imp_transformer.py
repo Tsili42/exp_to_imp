@@ -77,23 +77,36 @@ def main():
     random.seed(args.seed)
     torch.cuda.manual_seed(args.seed)
 
-    dataset = FreshSlidingWindowDataset(n=args.T, stage=1, curriculum_type=args.curr_type, type='full_parity')
+    dataset = FreshSlidingWindowDataset(n=args.T, stage=1, curriculum_type=args.curr_type, _type=args.task)
 
     dataloader = DataLoader(dataset, batch_size=args.B)
 
     # if mlp_width is None, set it to d_embd * 4
     if args.mpl_width is None:
         args.mpl_width = args.d_embd * 4
-    gpt_config = GPT2Config(
-        vocab_size=4,    # Tokens: 0 and 1
-        n_positions=args.T,   # Transformer sees sequences of length T
-        n_embd=args.d_embd,   # Embedding dimension
-        n_layer=args.depth,   # Number of transformer blocks
-        n_head=args.n_heads,   # Number of attention heads
-        n_inner=args.mpl_width,  # Feedforward layer size
-        activation_function="gelu_new",
-        seed=args.seed
-    )
+    if args.task.startswith('full_C'):
+        states_n = int(args.task[6:])
+        gpt_config = GPT2Config(
+            vocab_size=2*states_n,    # Tokens: 0 and 1
+            n_positions=args.T,   # Transformer sees sequences of length T
+            n_embd=args.d_embd,   # Embedding dimension
+            n_layer=args.depth,   # Number of transformer blocks
+            n_head=args.n_heads,   # Number of attention heads
+            n_inner=args.mpl_width,  # Feedforward layer size
+            activation_function="gelu_new",
+            seed=args.seed
+        )
+    elif args.type == 'full_parity':
+        gpt_config = GPT2Config(
+            vocab_size=4,    # Tokens: 0 and 1
+            n_positions=args.T,   # Transformer sees sequences of length T
+            n_embd=args.d_embd,   # Embedding dimension
+            n_layer=args.depth,   # Number of transformer blocks
+            n_head=args.n_heads,   # Number of attention heads
+            n_inner=args.mpl_width,  # Feedforward layer size
+            activation_function="gelu_new",
+            seed=args.seed
+        )
     model = GPT2LMHeadModel(gpt_config)
     model.to(device)
 
@@ -101,11 +114,13 @@ def main():
     model.train()
 
     train_loss, train_acc = [], []
-    stage = 1
+    stage, success = 1, False
     for step in range(args.epochs):
         inputs, targets = next(iter(dataloader))
         inputs = inputs.to(device)
         targets = targets.to(device)
+        if step == 0:
+            print(inputs, targets)
         optimizer.zero_grad()
 
         outputs = model(input_ids=inputs)
@@ -115,10 +130,11 @@ def main():
         loss.backward()
         optimizer.step()
 
-        if loss < args.threshold:
+        if loss < args.threshold and args.curr_type != 'none':
             stage += 1
             print(f"------Stage {stage}: Loss = {loss.item():.4f}-------")
             if stage > args.T:
+                success = True
                 break
             dataset.set_stage(stage)
 
@@ -132,9 +148,6 @@ def main():
             print(f"Accuracy: {acc.item():.4f}")
             train_acc.append(acc.item())
             train_loss.append(loss.item())
-
-        if step == args.epochs:
-            break
 
     plt.plot(range(0, len(train_loss) * STEP, STEP), train_loss)
     plt.xlabel('iters')
@@ -156,11 +169,14 @@ def main():
 
     # save the model
     torch.save(model.state_dict(), os.path.join(path, 'model.pth'))
+
+    # save whether we succeeded
+    np.save(os.path.join(path, 'curriculum_stats.npy'), np.array([success, stage]))
     
 
 def retrieve_config(sweep_step):
     grid = {
-        'task': ['full_parity'],
+        'task': ['full_C4', 'full_C15'],
         'depth': [2, 4, 8, 16],
         'T': [5, 10, 25],
         'd_embd': [128],
@@ -169,10 +185,10 @@ def retrieve_config(sweep_step):
         'lr': [1e-4],
         'B': [256],
         'epochs': [100000],
-        'curr_type': ['left', 'right'],
+        'curr_type': ['right', 'left', 'none'],
         'step_size': [1],
         'threshold': [0.01],
-        'seed': [42, 43, 44]
+        'seed': [42, 43, 44, 45, 46]
     }
     
     grid_setups = list(
