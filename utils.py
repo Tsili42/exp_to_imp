@@ -117,7 +117,7 @@ def cot_full_Cn(seq_length, n, n_samples=1,
         if stage <= seq_length:
             # keep states up to (seq_length - stage), then keep the final
             # (which is states[:, -1])
-            subset = states[:, :seq_length - (stage - 1)]
+            subset = states[:, :-stage]
             final_state = states[:, -1:].clone()  # shape (n_samples, 1)
             # So we basically remove the states in the range [seq_length-(stage-1), seq_length-1),
             # but re-add the last one
