@@ -5,27 +5,26 @@ D=8
 WIDTH=None
 DEPTH=None
 BATCH_SIZE=256
-LR=2e-3
+LR=1e-3
 TOTAL_STEPS=50000
-SWITCH_THRESHOLD=1e-5
-FINAL_SWITCH_THRESHOLD=1e-7
-DATASET_SIZE=100000
+SWITCH_THRESHOLD=1e-3
+FINAL_SWITCH_THRESHOLD=1e-3
+DATASET_SIZE=20000
 
 # mark as case_3
-SAVE_DIR="./results_mlp/case_3"
+SAVE_DIR="./results_mlp/case_2_threshold"
 
 # ─── Curriculum phases ──────────────────────────────────
 # at phase t: input_layers=[0], output_layers=[t], threshold uses SWITCH_THRESHOLD
-# PHASES='[
-#   {"input_layers":[0],"output_layers":[1],"threshold":'"${SWITCH_THRESHOLD}"'},
-#   {"input_layers":[0],"output_layers":[2],"threshold":'"${SWITCH_THRESHOLD}"'},
-#   {"input_layers":[0],"output_layers":[3],"threshold":'"${FINAL_SWITCH_THRESHOLD}"'}
-# ]'
 PHASES='[
-  {"input_layers":[0],"output_layers":[1],"num_steps":10000},
-  {"input_layers":[0],"output_layers":[2],"num_steps":10000},
-  {"input_layers":[0],"output_layers":[3],"num_steps":10000}
+  {"input_layers":[0],"output_layers":[1],"threshold":'"${SWITCH_THRESHOLD}"'},
+  {"input_layers":[0],"output_layers":[1,2],"threshold":'"${SWITCH_THRESHOLD}"'},
+  {"input_layers":[0],"output_layers":[1,2,3],"threshold":'"${SWITCH_THRESHOLD}"'}
 ]'
+# PHASES='[{"input_layers":[0],"output_layers":[1],"num_steps":1000},
+# {"input_layers":[0],"output_layers":[2],"num_steps":1000},
+#   {"input_layers":[0],"output_layers":[3],"num_steps":1000}
+# ]'
 
 # ─── Flags ─────────────────────────────────────────────
 RECORD_FINAL=""                  # --record_final (not used by script)
@@ -42,7 +41,7 @@ else
 fi
 
 # ─── Run ────────────────────────────────────────────────
-python mlp_layer_by_layer_cot.py \
+python mlp_centered.py \
   --d "$D" \
   --width "$WIDTH" \
   --depth "$DEPTH" \
