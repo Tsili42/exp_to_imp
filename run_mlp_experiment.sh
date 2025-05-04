@@ -1,25 +1,27 @@
 #!/usr/bin/env bash
 
 # ─── Default hyperparameters ────────────────────────────
-D=8
+D=32
 WIDTH=None
 DEPTH=None
 BATCH_SIZE=256
-LR=1e-3
-TOTAL_STEPS=50000
+LR=1e-2
+TOTAL_STEPS=500000
 SWITCH_THRESHOLD=1e-3
 FINAL_SWITCH_THRESHOLD=1e-3
-DATASET_SIZE=20000
+DATASET_SIZE=200000 # do fresh data instead 
 
 # mark as case_3
-SAVE_DIR="./results_mlp/case_2_threshold"
+SAVE_DIR="./results_mlp/case_32_3_threshold"
 
 # ─── Curriculum phases ──────────────────────────────────
 # at phase t: input_layers=[0], output_layers=[t], threshold uses SWITCH_THRESHOLD
 PHASES='[
   {"input_layers":[0],"output_layers":[1],"threshold":'"${SWITCH_THRESHOLD}"'},
-  {"input_layers":[0],"output_layers":[1,2],"threshold":'"${SWITCH_THRESHOLD}"'},
-  {"input_layers":[0],"output_layers":[1,2,3],"threshold":'"${SWITCH_THRESHOLD}"'}
+  {"input_layers":[0],"output_layers":[2],"threshold":'"${SWITCH_THRESHOLD}"'},
+  {"input_layers":[0],"output_layers":[3],"threshold":'"${SWITCH_THRESHOLD}"'},
+  {"input_layers":[0],"output_layers":[4],"threshold":'"${SWITCH_THRESHOLD}"'},
+  {"input_layers":[0],"output_layers":[5],"threshold":'"${SWITCH_THRESHOLD}"'}
 ]'
 # PHASES='[{"input_layers":[0],"output_layers":[1],"num_steps":1000},
 # {"input_layers":[0],"output_layers":[2],"num_steps":1000},

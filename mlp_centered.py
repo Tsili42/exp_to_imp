@@ -11,6 +11,8 @@ from torch.utils.data import Dataset, DataLoader
 import numpy as np
 import matplotlib.pyplot as plt
 
+#check that the output is correctly aligned (i.e. final loss sould be computed against s[L][0])
+
 # =============================================================================
 # Utility functions for saving/loading and plotting
 # =============================================================================
