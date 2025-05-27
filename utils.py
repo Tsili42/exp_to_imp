@@ -1,11 +1,12 @@
 import torch
 import torch.nn as nn
 
-import random
+import random, math
 import numpy as np
 
 import itertools
 from torch.utils.data import IterableDataset
+from typing import Optional
 
 def biased_parity(n, k, n_samples, p=0.1, seed=42):
     'Data generation'
@@ -42,9 +43,155 @@ def staircase_to_parity(n, k, n_samples, stage=2, curriculum_type='left', seed=4
 
     return samples, targets
 
+def _lehmer_rank(perm: list[int]) -> int:
+    """Encode a permutation as an integer in [0,n!-1] via Lehmer code."""
+    n = len(perm)
+    rank = 0
+    factorial = math.factorial
+    for i in range(n):
+        c = sum(perm[i] > perm[j] for j in range(i + 1, n))
+        rank += c * factorial(n - i - 1)
+    return rank
+
+def sample_cn_inputs(seq_length: int,
+                     n: int,
+                     n_samples: int = 1,
+                     tv_frac: float = 0.0,
+                     preferred: int | None = None,
+                     seed: int | None = None,
+                     min_prob: float = 0.0) -> torch.LongTensor:
+    """
+    Draw inputs for a C_n automaton with a dimension-free knob in [0,1].
+
+    Parameters
+    ----------
+    tv_frac : float in [0,1]
+        0 ⇒ exact uniform, 1 ⇒ point mass on `preferred`.
+    min_prob : float in [0,1/n]
+        Optional lower bound on the probability of every symbol.
+        If tv_frac would violate this, it is reduced automatically.
+    """
+    max_tv  = 1.0 - 1.0/n
+    tv      = max_tv * max(0.0, min(tv_frac, 1.0))
+
+    # enforce minimum‑probability constraint if requested
+    if min_prob > 0:
+        alpha_cap = 1 - n * min_prob
+        tv_cap    = alpha_cap * max_tv
+        tv        = min(tv, tv_cap)
+
+    if seed is not None:
+        random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
+
+    if preferred is None:
+        preferred = random.randrange(n)
+
+    alpha   = tv / max_tv
+    probs   = np.full(n, (1 - alpha) / n)
+    probs[preferred] = alpha + (1 - alpha) / n
+
+    draws = np.random.choice(np.arange(n),
+                             size=(n_samples, seq_length),
+                             p=probs)
+    return torch.tensor(draws, dtype=torch.long)
+
+def cot_full_Sn(
+    seq_length: int,
+    n: int,
+    n_samples: int = 1,
+    stage: int = 1,
+    curriculum_type: str = "none",
+    p: float = 0.,
+    remove_order=None,
+    seed: Optional[int] = 42,
+) -> torch.LongTensor:
+    """
+    Autoregressive data for the symmetric group S_n with four generators:
+        0 : identity
+        1 : n-cycle  
+        2 : swap     τ = (01)
+        3 : swap     τ = (12)        
+
+    Output shape: (n_samples, seq_length + K)
+      first  seq_length columns : input tokens (0 or 1)
+      next   K columns          : states encoded as Lehmer ranks, offset by 2
+    """
+    if seed is not None:
+        random.seed(seed)
+        torch.manual_seed(seed)
+
+    # 1. inputs ---------------------------------------------------------\
+    if seed is not None:
+        inputs = sample_cn_inputs(seq_length=seq_length,
+                            n=4,
+                            n_samples=n_samples,
+                            tv_frac=p,
+                            preferred=None,
+                            seed=seed)
+    else:
+        inputs = sample_cn_inputs(seq_length=seq_length,
+                            n=4,
+                            n_samples=n_samples,
+                            tv_frac=p,
+                            preferred=None)
+
+
+    # 2. state updates --------------------------------------------------
+    states = torch.zeros(n_samples, seq_length, dtype=torch.long)
+
+    for i in range(n_samples):
+        perm = list(range(n))  # identity permutation
+        for t in range(seq_length):
+            tok = inputs[i, t].item()
+            if tok == 0:  # apply identity
+                pass
+            elif tok == 1:  # apply n‑cycle σ
+                # shift left: (0 1 2 … n−1)
+                perm = perm[1:] + perm[:1]
+            elif tok == 2:         # apply transposition τ = (0 1)
+                perm[0], perm[1] = perm[1], perm[0]
+            elif tok == 3:         # apply transposition τ = (1 2)
+                perm[1], perm[2] = perm[2], perm[1]
+
+            states[i, t] = _lehmer_rank(perm)
+
+    # offset states to avoid collision with input tokens {0,1,2,3}
+    states += 4
+
+    # 3. curriculum -----------------------------------------------------
+    if curriculum_type == "none":
+        states = states[:, -1:]
+    elif curriculum_type == "left":
+        keep_start = max(stage - 1, 0)
+        states = states[:, keep_start:]
+    elif curriculum_type == "right":
+        if stage <= seq_length:
+            subset = states[:, :-stage]
+            final_state = states[:, -1:].clone()
+            states = torch.cat([subset, final_state], dim=1)
+        else:
+            states = states[:, -1:].clone()
+    elif curriculum_type == "random_order":
+        # Remove the first (stage - 1) tokens from positions defined by remove_order.
+        for i in range(stage-1):
+            if remove_order[i] < states.shape[1]:
+                states[:, remove_order[i]] = -1
+        # Remove the -1 tokens from the tensor.
+        states = states[states != -1].view(n_samples, -1)
+    elif curriculum_type == 'even':
+        states = states[:, 2**(stage-1)-1::2**(stage-1)]
+    elif curriculum_type == 'linear_composition':
+        states = states[:, stage-1::stage]
+    else:
+        raise ValueError(f"Unknown curriculum_type={curriculum_type}")
+
+    # 4. concatenate ----------------------------------------------------
+    data = torch.cat([inputs, states], dim=1)
+    return data
+
 def cot_full_Cn(seq_length, n, n_samples=1, 
-                stage=1, curriculum_type='none', 
-                seed=42):
+                stage=1, curriculum_type='none',
+                p=0.5, remove_order=None, seed=42): 
     """
     Generates data from a Cn automaton that sums input symbols (mod n) sequentially.
     
@@ -62,6 +209,7 @@ def cot_full_Cn(seq_length, n, n_samples=1,
         n_samples (int): Number of samples to generate.
         stage (int): For 'left' or 'right' curricula, determines how many states to skip.
         curriculum_type (str): 'none', 'left', 'right'.
+        p (float): Bias of input distribution.
         seed (int or None): Random seed for reproducibility. Set to None to get fresh data every call.
     
     Returns:
@@ -77,11 +225,24 @@ def cot_full_Cn(seq_length, n, n_samples=1,
 
     # Step 1: Generate random input symbols
     #   shape = (n_samples, seq_length), each entry in [0, n-1]
-    inputs = []
-    for _ in range(n_samples):
-        row = [random.randint(0, n-1) for _ in range(seq_length)]
-        inputs.append(row)
-    inputs = torch.tensor(inputs, dtype=torch.long)
+    # inputs = []
+    # for _ in range(n_samples):
+    #     row = [random.randint(0, n-1) for _ in range(seq_length)]
+    #     inputs.append(row)
+    # inputs = torch.tensor(inputs, dtype=torch.long)
+    if seed is not None:
+        inputs = sample_cn_inputs(seq_length=seq_length,
+                            n=n,
+                            n_samples=n_samples,
+                            tv_frac=p,
+                            preferred=None,
+                            seed=seed)
+    else:
+        inputs = sample_cn_inputs(seq_length=seq_length,
+                            n=n,
+                            n_samples=n_samples,
+                            tv_frac=p,
+                            preferred=None)
 
     # Step 2: Compute partial sums (states)
     #   states[i, t] is the state after reading inputs[i, :t+1].
@@ -125,13 +286,111 @@ def cot_full_Cn(seq_length, n, n_samples=1,
         else:
             # If stage is bigger than seq_length, you'd effectively keep only final
             states = states[:, -1:].clone()
-
+    elif curriculum_type == "random_order":
+        # Remove the first (stage - 1) tokens from positions defined by remove_order.
+        for i in range(stage-1):
+            if remove_order[i] < states.shape[1]:
+                states[:, remove_order[i]] = -1
+        # Remove the -1 tokens from the tensor.
+        states = states[states != -1].view(n_samples, -1)
+    elif curriculum_type == 'even':
+        states = states[:, 2**(stage-1)-1::2**(stage-1)]
+    elif curriculum_type == 'linear_composition':
+        states = states[:, stage-1::stage]
     else:
         raise ValueError(f"Unknown curriculum_type={curriculum_type}")
 
     # Finally, we concatenate the inputs with the (possibly truncated) states
     data = torch.cat([inputs, states], dim=1)  # shape = (n_samples, seq_length + #states_kept)
 
+    return data
+
+def cot_full_gridworld(seq_length: int,
+                       n: int,
+                       n_samples: int = 1,
+                       stage: int = 1,
+                       curriculum_type: str = 'none',
+                       p: float = 0.5,
+                       seed: int | None = 42) -> torch.Tensor:
+    """
+    Generates data from a 1-D gridworld automaton with hard walls at the ends.
+
+    Parameters
+    ----------
+    seq_length : int
+        Number of input symbols per sample.
+    n : int
+        Number of states in the line world (≥ 2; state 0 is the left wall,
+        state n-1 the right wall).
+    n_samples : int, default 1
+        How many sequences to generate.
+    stage : int, default 1
+        As in `cot_full_Cn`: how many intermediate states to skip for
+        'left' or 'right' curricula.
+    curriculum_type : {'none', 'left', 'right'}, default 'none'
+        Which curriculum to apply.
+    p : float in [0, 1]
+        Probability of moving left.
+        If p=0.5, uniform left/right symbols are generated.
+    seed : int | None, default 42
+        RNG seed.  Pass None for fresh randomness each call.
+
+    Returns
+    -------
+    torch.Tensor
+        Shape (n_samples, seq_length + K), K ≥ 1, dtype long.
+        Each row: [inputs …, states …] where
+          • inputs ∈ {0,1}   (0 = left, 1 = right)
+          • states ∈ {n, …, 2n-1}  (original index + n)
+    """
+    if n < 2:
+        raise ValueError("n must be at least 2 (need distinct left/right walls)")
+    if seed is not None:
+        random.seed(seed)
+        torch.manual_seed(seed)
+
+    # ---------- step 1: inputs ----------
+    # uniform left right symbols
+    # inputs = torch.randint(0, 2, (n_samples, seq_length), dtype=torch.long)
+    # biased left right symbols
+    inputs = torch.empty((n_samples, seq_length), dtype=torch.long)
+    for s in range(n_samples):
+        for t in range(seq_length):
+            if random.random() < p:
+                inputs[s, t] = 0
+            else:
+                inputs[s, t] = 1
+
+    # ---------- step 2: states ----------
+    states = torch.empty((n_samples, seq_length), dtype=torch.long)
+    for s in range(n_samples):
+        curr_state = 0
+        for t in range(seq_length):
+            move = inputs[s, t].item()
+            if move == 0 and curr_state > 0:              # left
+                curr_state -= 1
+            elif move == 1 and curr_state < n - 1:        # right
+                curr_state += 1
+            states[s, t] = curr_state + 2                # map states to distinct values
+
+    # ---------- curriculum handling ----------
+    if curriculum_type == 'none':
+        states = states[:, -1:]                          # keep only final
+    elif curriculum_type == 'left':
+        keep_start = max(stage - 1, 0)
+        states = states[:, keep_start:]
+    elif curriculum_type == 'right':
+        if stage <= seq_length:
+            subset = states[:, :-stage]
+            final_state = states[:, -1:].clone()
+            states = torch.cat([subset, final_state], dim=1)
+        else:
+            states = states[:, -1:].clone()
+    else:
+        raise ValueError(f"Unknown curriculum_type={curriculum_type}")
+
+    # ---------- concatenate ----------
+    data = torch.cat([inputs, states], dim=1)
     return data
 
 def cot_sparse_parity(n, k, n_samples, stage=1, curriculum_type='none', seed=None) -> torch.Tensor:
@@ -235,15 +494,15 @@ class FreshSlidingWindowDataset(IterableDataset):
     """
     Each time its iterator is invoked, this dataset:
       1. Generates a fresh full sequence (using cot_parity with n_samples=1).
-      2. Remaps the tokens from [-1, 1] to [0, 1] (so that they match a vocabulary of size 2).
-      3. Yields ALL sliding windows (of length n) along with their one-token shifted targets.
+      2. Yields ALL sliding windows (of length n) along with their one-token shifted targets.
     """
-    def __init__(self, n, k=42, stage=1, curriculum_type='none', _type='sparse_parity'):
+    def __init__(self, n, k=42, stage=1, curriculum_type='none', _type='sparse_parity', p_bias=0.0):
         self.n = n      # Desired window (context) length for the transformer.
         self.k = k
         self.stage = stage
         self.curriculum_type = curriculum_type
         self.type = _type
+        self.p_bias = p_bias
     
     def set_stage(self, stage):
         """Set a parameter that will be read inside __iter__."""
@@ -264,7 +523,11 @@ class FreshSlidingWindowDataset(IterableDataset):
             elif self.type.startswith('full_C'):
                 states_n = int(self.type[6:])
                 full_seq = cot_full_Cn(self.n, states_n, n_samples=1, stage=self.stage, 
-                                       curriculum_type=self.curriculum_type, seed=None)
+                                       curriculum_type=self.curriculum_type, p=self.p_bias, seed=None)
+            elif self.type.startswith('grid_world'):
+                states_n = int(self.type[10:])
+                full_seq = cot_full_gridworld(self.n, states_n, n_samples=1, stage=self.stage, 
+                                              curriculum_type=self.curriculum_type, p=self.p_bias + 0.5, seed=None)
             # Remove the batch dimension.
             full_seq = full_seq.squeeze(0)
             # print(full_seq)
@@ -278,13 +541,71 @@ class FreshSlidingWindowDataset(IterableDataset):
                 # y is the next tokens [i+1, ..., i + n]
                 y = full_seq[i + 1 : i + self.n + 1].clone()  # clone so we can modify
 
-                # For full_parity, the first n indices (0..n-1) are random bits,
-                # and the next n indices (n..2n-1) are states.
                 # We only want to compute loss on the last token of the window,
                 # so we set the rest of the values to -1.
                 y[0:-1] = -1
 
                 yield x, y
+
+class FullContextDataset(IterableDataset):
+    """
+    Each time its iterator is invoked, this dataset:
+      1. Generates a fresh full sequence (using cot_parity with n_samples=1).
+      2. Yields the entire sequence along with its one-token shifted targets.
+    """
+    def __init__(self, n, k=42, stage=1, curriculum_type='none', _type='sparse_parity', p_bias=0.0, remove_order=None):
+        self.n = n      # Desired simulation time.
+        self.k = k
+        self.stage = stage
+        self.curriculum_type = curriculum_type
+        self.type = _type
+        self.p_bias = p_bias
+
+        if self.curriculum_type == 'random_order' and remove_order is None:
+            # generate a random permutation of the sequence indices
+            self.remove_order = [x.item() for x in torch.randperm(self.n-1)]
+            print("Permutation:", self.remove_order)
+        elif self.curriculum_type == 'random_order':
+            self.remove_order = remove_order
+        else:
+            self.remove_order = None
+    
+    def set_stage(self, stage):
+        """Set a parameter that will be read inside __iter__."""
+        self.stage = stage
+
+    def __iter__(self):
+        # In an infinite loop, generate a new full sequence and yield all sliding windows.
+        while True:
+            # Generate 1 fresh full sequence (n_samples=1).
+            if self.type == 'full_parity':
+                full_seq = cot_full_parity(self.n, n_samples=1, stage=self.stage, 
+                                           curriculum_type=self.curriculum_type, seed=None)
+            elif self.type == 'sparse_parity':
+                # Use cot_sparse_parity for the sparse parity case.
+                full_seq = cot_sparse_parity(self.n, self.k, n_samples=1, stage=self.stage, 
+                                            curriculum_type=self.curriculum_type, seed=None)
+            elif self.type.startswith('full_C'):
+                states_n = int(self.type[6:])
+                full_seq = cot_full_Cn(self.n, states_n, n_samples=1, stage=self.stage, 
+                                       curriculum_type=self.curriculum_type, p=self.p_bias, remove_order=self.remove_order, seed=None)
+            elif self.type.startswith('grid_world'):
+                states_n = int(self.type[10:])
+                full_seq = cot_full_gridworld(self.n, states_n, n_samples=1, stage=self.stage, 
+                                              curriculum_type=self.curriculum_type, p=self.p_bias, seed=None)
+            elif self.type.startswith('full_S'):
+                states_n = int(self.type[6:])
+                full_seq = cot_full_Sn(self.n, states_n, n_samples=1, stage=self.stage, 
+                                       curriculum_type=self.curriculum_type, p=self.p_bias, remove_order=self.remove_order, seed=None)
+            # Remove the batch dimension.
+            full_seq = full_seq.squeeze(0)
+            x = full_seq[:-1]
+            y = full_seq[1:].clone()
+
+            # mask out the inputs
+            y[:self.n-1] = -1
+            
+            yield x, y
 
 def fourier_coefficients(f, n, inputs=None, device='cpu', max_order=3):
     # Generate all possible inputs in {-1, +1}^n
