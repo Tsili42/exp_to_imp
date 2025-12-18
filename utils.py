@@ -8,6 +8,18 @@ import itertools
 from torch.utils.data import IterableDataset
 from typing import Optional
 
+def geometric_soft(T, total_iters, alpha=0.5):
+    r = 2 ** (-alpha)                       # r in (0,1)
+    weights = [r ** (T - k + 1) for k in range(1, T + 1)]
+    Z = sum(weights)
+    props = [w / Z for w in weights]
+    iters = [int(p * total_iters) for p in props]
+    # fix rounding, give remainder from last backwards
+    rem = total_iters - sum(iters)
+    for i in range(rem):
+        iters[T-1 - (i % T)] += 1
+    return iters
+
 def biased_parity(n, k, n_samples, p=0.1, seed=42):
     'Data generation'
 
@@ -52,6 +64,37 @@ def _lehmer_rank(perm: list[int]) -> int:
         c = sum(perm[i] > perm[j] for j in range(i + 1, n))
         rank += c * factorial(n - i - 1)
     return rank
+
+def sample_biased_01_inputs(seq_length: int,
+                              n_samples: int = 1,
+                              p: float = 0.5,
+                              seed: int | None = None) -> torch.LongTensor:
+    """
+    Draw biased Bernoulli samples.
+
+    Parameters
+    ----------
+    seq_length : int
+        Length of the input sequences.
+    n_samples : int
+        Number of samples to draw.
+    p : float
+        Probability of drawing 1 (default: 0.5).
+    seed : int | None
+        Random seed for reproducibility (default: None).
+
+    Returns
+    -------
+    torch.LongTensor
+        Tensor of shape (n_samples, seq_length) containing the drawn inputs.
+    """
+    if seed is not None:
+        random.seed(seed)
+        torch.manual_seed(seed)
+
+    probs = [1-p, p]
+    draws = np.random.choice([0, 1], size=(n_samples, seq_length), p=probs)
+    return torch.tensor(draws, dtype=torch.long)
 
 def sample_cn_inputs(seq_length: int,
                      n: int,
@@ -162,7 +205,7 @@ def cot_full_Sn(
     if curriculum_type == "none":
         states = states[:, -1:]
     elif curriculum_type == "left":
-        keep_start = max(stage - 1, 0)
+        keep_start = min(max(stage - 1, 0), seq_length - 1)
         states = states[:, keep_start:]
     elif curriculum_type == "right":
         if stage <= seq_length:
@@ -181,6 +224,7 @@ def cot_full_Sn(
     elif curriculum_type == 'even':
         states = states[:, 2**(stage-1)-1::2**(stage-1)]
     elif curriculum_type == 'linear_composition':
+        stage = min(stage, seq_length)
         states = states[:, stage-1::stage]
     else:
         raise ValueError(f"Unknown curriculum_type={curriculum_type}")
@@ -231,18 +275,31 @@ def cot_full_Cn(seq_length, n, n_samples=1,
     #     inputs.append(row)
     # inputs = torch.tensor(inputs, dtype=torch.long)
     if seed is not None:
-        inputs = sample_cn_inputs(seq_length=seq_length,
-                            n=n,
-                            n_samples=n_samples,
-                            tv_frac=p,
-                            preferred=None,
-                            seed=seed)
+        if n == 2:
+            # just bias the probability of 0 vs 1
+            inputs = sample_biased_01_inputs(seq_length=seq_length,
+                                        n_samples=n_samples,
+                                        p=p,
+                                        seed=seed)
+        else:
+            inputs = sample_cn_inputs(seq_length=seq_length,
+                                n=n,
+                                n_samples=n_samples,
+                                tv_frac=p,
+                                preferred=None,
+                                seed=seed)
     else:
-        inputs = sample_cn_inputs(seq_length=seq_length,
-                            n=n,
-                            n_samples=n_samples,
-                            tv_frac=p,
-                            preferred=None)
+        if n == 2:
+            # just bias the probability of 0 vs 1
+            inputs = sample_biased_01_inputs(seq_length=seq_length,
+                                        n_samples=n_samples,
+                                        p=p)
+        else:
+            inputs = sample_cn_inputs(seq_length=seq_length,
+                                n=n,
+                                n_samples=n_samples,
+                                tv_frac=p,
+                                preferred=None)
 
     # Step 2: Compute partial sums (states)
     #   states[i, t] is the state after reading inputs[i, :t+1].
@@ -268,8 +325,8 @@ def cot_full_Cn(seq_length, n, n_samples=1,
 
     elif curriculum_type == 'left':
         # Remove the first (stage - 1) states, but keep the rest (including final)
-        # We must not exceed the number of states (seq_length).
-        keep_start = max(stage - 1, 0)
+        # We must make sure that the final state is always kept.
+        keep_start = min(max(stage - 1, 0), seq_length - 1)
         states = states[:, keep_start:]
 
     elif curriculum_type == 'right':
@@ -294,8 +351,13 @@ def cot_full_Cn(seq_length, n, n_samples=1,
         # Remove the -1 tokens from the tensor.
         states = states[states != -1].view(n_samples, -1)
     elif curriculum_type == 'even':
+        # always keep final state
+        final_state = states[:, -1:].clone()
         states = states[:, 2**(stage-1)-1::2**(stage-1)]
+        states = torch.cat([states, final_state], dim=1)
     elif curriculum_type == 'linear_composition':
+        # make sure stage is at most seq_length
+        stage = min(stage, seq_length)
         states = states[:, stage-1::stage]
     else:
         raise ValueError(f"Unknown curriculum_type={curriculum_type}")
@@ -548,13 +610,8 @@ class FreshSlidingWindowDataset(IterableDataset):
                 yield x, y
 
 class FullContextDataset(IterableDataset):
-    """
-    Each time its iterator is invoked, this dataset:
-      1. Generates a fresh full sequence (using cot_parity with n_samples=1).
-      2. Yields the entire sequence along with its one-token shifted targets.
-    """
-    def __init__(self, n, k=42, stage=1, curriculum_type='none', _type='sparse_parity', p_bias=0.0, remove_order=None):
-        self.n = n      # Desired simulation time.
+    def __init__(self, T, k=42, stage=1, curriculum_type='none', _type='sparse_parity', p_bias=0.5, remove_order=None):
+        self.T = T     # Desired simulation time.
         self.k = k
         self.stage = stage
         self.curriculum_type = curriculum_type
@@ -563,7 +620,7 @@ class FullContextDataset(IterableDataset):
 
         if self.curriculum_type == 'random_order' and remove_order is None:
             # generate a random permutation of the sequence indices
-            self.remove_order = [x.item() for x in torch.randperm(self.n-1)]
+            self.remove_order = [x.item() for x in torch.randperm(self.T-1)]
             print("Permutation:", self.remove_order)
         elif self.curriculum_type == 'random_order':
             self.remove_order = remove_order
@@ -579,31 +636,38 @@ class FullContextDataset(IterableDataset):
         while True:
             # Generate 1 fresh full sequence (n_samples=1).
             if self.type == 'full_parity':
-                full_seq = cot_full_parity(self.n, n_samples=1, stage=self.stage, 
+                full_seq = cot_full_parity(self.T, n_samples=1, stage=self.stage, 
                                            curriculum_type=self.curriculum_type, seed=None)
             elif self.type == 'sparse_parity':
                 # Use cot_sparse_parity for the sparse parity case.
-                full_seq = cot_sparse_parity(self.n, self.k, n_samples=1, stage=self.stage, 
+                full_seq = cot_sparse_parity(self.T, self.k, n_samples=1, stage=self.stage, 
                                             curriculum_type=self.curriculum_type, seed=None)
             elif self.type.startswith('full_C'):
                 states_n = int(self.type[6:])
-                full_seq = cot_full_Cn(self.n, states_n, n_samples=1, stage=self.stage, 
+                full_seq = cot_full_Cn(self.T, states_n, n_samples=1, stage=self.stage, 
                                        curriculum_type=self.curriculum_type, p=self.p_bias, remove_order=self.remove_order, seed=None)
+                eos_token = 2*states_n 
             elif self.type.startswith('grid_world'):
                 states_n = int(self.type[10:])
-                full_seq = cot_full_gridworld(self.n, states_n, n_samples=1, stage=self.stage, 
+                full_seq = cot_full_gridworld(self.T, states_n, n_samples=1, stage=self.stage, 
                                               curriculum_type=self.curriculum_type, p=self.p_bias, seed=None)
             elif self.type.startswith('full_S'):
                 states_n = int(self.type[6:])
-                full_seq = cot_full_Sn(self.n, states_n, n_samples=1, stage=self.stage, 
+                full_seq = cot_full_Sn(self.T, states_n, n_samples=1, stage=self.stage, 
                                        curriculum_type=self.curriculum_type, p=self.p_bias, remove_order=self.remove_order, seed=None)
+                eos_token = math.factorial(states_n) + 4
+
             # Remove the batch dimension.
             full_seq = full_seq.squeeze(0)
+
+            # Append a EOS token at the end
+            full_seq = torch.cat([full_seq, torch.tensor([eos_token]).view(-1)])
+
             x = full_seq[:-1]
             y = full_seq[1:].clone()
 
             # mask out the inputs
-            y[:self.n-1] = -1
+            y[:self.T-1] = -1
             
             yield x, y
 
@@ -706,7 +770,6 @@ def acc_calc(dataloader, model, mask_idx=None, device='cpu', args=None, faithful
     
     return acc / total
 
-
 def loss_calc(dataloader, model, loss_fn, device='cuda'):
     model.eval()
 
@@ -733,7 +796,6 @@ def circuit_discovery_linear(epoch, saved_model, norms, dataloader, device='cuda
             return k, idx
     
     return float('inf'), None # mistake
-    
     
 def circuit_discovery_binary(epoch, saved_model, norms, dataloader, device='cuda', args=None):
     # Calculate least number of neurons that recovers original (train set) performance with binary search (assuming that it increases monotonically)
@@ -763,7 +825,6 @@ def circuit_discovery_binary(epoch, saved_model, norms, dataloader, device='cuda
         prev_k = k
     
     return min_k, min_idx
-
 
 # -------------------------------
 # Custom Transformer Encoder Layer
