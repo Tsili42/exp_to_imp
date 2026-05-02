@@ -55,6 +55,25 @@ def staircase_to_parity(n, k, n_samples, stage=2, curriculum_type='left', seed=4
 
     return samples, targets
 
+def sample_cn_inputs_sum_biased(seq_length: int,
+                                n: int,
+                                n_samples: int = 1,
+                                p: float = 0.0,
+                                seed: int | None = None) -> torch.LongTensor:
+    """
+    Draw inputs for a C_n automaton with a bias towards higher or lower sums. We sample each symbol from
+    Bin(n-1, p).
+
+    Parameters
+    ----------
+    p : float in [0,1]
+    """
+    if seed is not None:
+        random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
+
+    draws = np.random.binomial(n - 1, p, size=(n_samples, seq_length))
+    return torch.tensor(draws, dtype=torch.long)
+
 def _lehmer_rank(perm: list[int]) -> int:
     """Encode a permutation as an integer in [0,n!-1] via Lehmer code."""
     n = len(perm)
@@ -62,7 +81,7 @@ def _lehmer_rank(perm: list[int]) -> int:
     factorial = math.factorial
     for i in range(n):
         c = sum(perm[i] > perm[j] for j in range(i + 1, n))
-        rank += c * factorial(n - i - 1)
+        rank += c * math.factorial(n - i - 1)
     return rank
 
 def sample_biased_01_inputs(seq_length: int,
@@ -90,7 +109,7 @@ def sample_biased_01_inputs(seq_length: int,
     """
     if seed is not None:
         random.seed(seed)
-        torch.manual_seed(seed)
+        np.random.seed(seed)
 
     probs = [1-p, p]
     draws = np.random.choice([0, 1], size=(n_samples, seq_length), p=probs)
@@ -138,6 +157,167 @@ def sample_cn_inputs(seq_length: int,
                              p=probs)
     return torch.tensor(draws, dtype=torch.long)
 
+def cot_full_cycle_connectivity(
+    cycle_size: int,
+    n_samples: int = 1,
+    stage: int = 1,
+    curriculum_type: str = "none",
+    seed: int | None = 42,
+    clockwise: bool = True
+) -> torch.LongTensor:
+    """
+    Chain-of-thought data for the connectivity-cycle task (two classes: one graph with two cycles of size n or one graph of a cycle of size 2n).
+
+    Each sample concatenates four pieces:
+      1) Graph description tokens.
+      2) Query nodes: source, destination.
+        3) DFS trace: a deterministic walk from the source around its cycle until returning to the source, with nodes offset by
+            +input_vocab_size (= 2 + 2*cycle_size) so they do not collide with input tokens.
+        4) Connectivity label: label_offset + b, where label_offset = input_vocab_size + 2*cycle_size + 2 and b ∈ {0, 1},
+            appended after the trace.
+
+    If the destination node lies on the same cycle as the source, the label is 1; otherwise 0.
+    """
+    if cycle_size < 3:
+        raise ValueError("cycle_size must be at least 3 to form a simple cycle")
+
+    if seed is not None:
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+
+    cnxn_id = 0
+    sep_id = 1
+    question_id = 2
+    total_nodes = 2 * cycle_size
+
+    # Token ids:
+    #   0 => connection token
+    #   1 => separator between edges
+    #   2 => question token (between source and destination nodes)
+    #   3..(2*cycle_size+2) => node ids
+    graph_tokens = list(range(3, 2 * cycle_size + 3))
+
+    # Offsets to keep trace/label distinct from inputs.
+    input_vocab_size = total_nodes
+    state_offset = input_vocab_size
+    label_offset = input_vocab_size + total_nodes + 3
+
+    samples: list[torch.Tensor] = []
+    for _ in range(n_samples):
+        # Draw a permutation of the 2n nodes
+        perm = list(np.random.permutation(graph_tokens))
+
+        # flip a coin to decide between Class A and B
+        if random.random() < 0.5:
+            # Class A: two disjoint cycles of size n
+            # print("Class A: two disjoint cycles")
+
+            cycle_a = perm[:cycle_size]
+            cycle_b = perm[cycle_size:]
+
+            # print("Cycle A nodes:", cycle_a)
+            # print("Cycle B nodes:", cycle_b)
+
+            edges_a = [(cycle_a[i], cycle_a[(i + 1) % cycle_size]) for i in range(cycle_size)]
+            edges_b = [(cycle_b[i], cycle_b[(i + 1) % cycle_size]) for i in range(cycle_size)]
+            edges = edges_a + edges_b
+
+            def same_cycle(u: int, v: int) -> bool:
+                return (u in cycle_a and v in cycle_a) or (u in cycle_b and v in cycle_b)
+
+            def get_cycle(u: int) -> list[int]:
+                return cycle_a if u in cycle_a else cycle_b
+            
+            # source node must be in cycle_a
+            src_node = random.choice(cycle_a)
+            # destination node must be in cycle_b
+            dest_node = random.choice(cycle_b)
+        else:
+            # Class B: one cycle of size 2n
+            # print("Class B: single cycle")
+            cycle_all = perm
+            # print("Cycle nodes:", cycle_all)
+            edges = [(cycle_all[i], cycle_all[(i + 1) % total_nodes]) for i in range(total_nodes)]
+
+            def same_cycle(u: int, v: int) -> bool:
+                return True
+
+            def get_cycle(u: int) -> list[int]:
+                return cycle_all
+            
+            # choose source randomly
+            src_node = random.choice(graph_tokens)
+            # choose destination at distance cyle_size away
+            src_idx = cycle_all.index(src_node)
+            dest_idx = (src_idx + cycle_size) % total_nodes
+            dest_node = cycle_all[dest_idx]
+        
+        # print("Source node:", src_node)
+        # print("Destination node:", dest_node)
+
+        edges = list(np.random.permutation(edges))
+
+        # Graph description tokens
+        graph_desc: list[int] = []
+        for idx, (u, v) in enumerate(edges):
+            graph_desc.extend([u, cnxn_id, v])
+            if idx < len(edges) - 1:
+                graph_desc.append(sep_id)
+        
+        # print('Graph description tokens (transformer input):', graph_desc)
+
+        # Deterministic DFS order: walk clockwise or counter-clockwise once around the source cycle.
+        cycle = get_cycle(src_node)
+        src_idx = cycle.index(src_node)
+        step = 1 if clockwise else -1
+        path_nodes = []
+        for k in range(len(cycle) + 1):  # include the return to source
+            idx = (src_idx + k * step) % len(cycle)
+            path_nodes.append(cycle[idx] + state_offset)
+            if cycle[idx] == dest_node:
+                # for class B, we stop early once we reach the dest_node to have same cot length as class A
+                break
+        path_tokens = torch.tensor(path_nodes, dtype=torch.long)
+
+        # print('DFS trace tokens (chain of thought):', path_tokens.tolist())
+
+        # Optional curriculum on the DFS trace.
+        if curriculum_type == 'none':
+            # remove chain of thought
+            path_tokens = torch.tensor([], dtype=torch.long)
+        elif curriculum_type == 'left':
+            keep_start = min(max(stage - 1, 0), path_tokens.size(0) - 1)
+            path_tokens = path_tokens[keep_start:]
+        elif curriculum_type == 'right':
+            if stage <= path_tokens.size(0):
+                # remove the last `stage` tokens (for the first stage, remove nothing)
+                # subset = path_tokens[:-stage]
+                # final_step = path_tokens[-1:].clone()
+                # path_tokens = torch.cat([subset, final_step], dim=0)
+                path_tokens = path_tokens[:-(stage-1)] if stage > 1 else path_tokens
+            else:
+                path_tokens = path_tokens[-1:].clone()
+        else:
+            raise ValueError(f"Unknown curriculum_type={curriculum_type}")
+
+        label_token = label_offset + int(same_cycle(src_node, dest_node))
+
+        # print('Connectivity label token:', label_token)
+
+        sample = torch.cat([
+            torch.tensor(graph_desc, dtype=torch.long),
+            torch.tensor([src_node, question_id, dest_node], dtype=torch.long),
+            path_tokens,
+            torch.tensor([label_token], dtype=torch.long),
+        ], dim=0)
+
+        samples.append(sample)
+
+    data = torch.stack(samples, dim=0)
+    # print('Final sample tokens:', data.tolist())
+    return data
+
 def cot_full_Sn(
     seq_length: int,
     n: int,
@@ -155,9 +335,9 @@ def cot_full_Sn(
         2 : swap     τ = (01)
         3 : swap     τ = (12)        
 
-    Output shape: (n_samples, seq_length + K)
-      first  seq_length columns : input tokens (0 or 1)
-      next   K columns          : states encoded as Lehmer ranks, offset by 2
+    Output shape: (n_samples, seq_length + K + 1)
+      first  seq_length columns : input tokens (0, 1, 2, 3)
+      next   K + 1 columns          : states encoded as Lehmer ranks, offset by 4
     """
     if seed is not None:
         random.seed(seed)
@@ -229,13 +409,14 @@ def cot_full_Sn(
     else:
         raise ValueError(f"Unknown curriculum_type={curriculum_type}")
 
-    # 4. concatenate ----------------------------------------------------
-    data = torch.cat([inputs, states], dim=1)
+    # 4. concatenate (together with starting state)
+    start_state = torch.full((n_samples, 1), 4, dtype=torch.long)  # starting state is identity mapped to 4
+    data = torch.cat([inputs, start_state, states], dim=1)
     return data
 
 def cot_full_Cn(seq_length, n, n_samples=1, 
                 stage=1, curriculum_type='none',
-                p=0.5, remove_order=None, seed=42): 
+                p=0.5, remove_order=None, seed=42, padded_input=False): 
     """
     Generates data from a Cn automaton that sums input symbols (mod n) sequentially.
     
@@ -257,14 +438,15 @@ def cot_full_Cn(seq_length, n, n_samples=1,
         seed (int or None): Random seed for reproducibility. Set to None to get fresh data every call.
     
     Returns:
-        Tensor of shape (n_samples, seq_length + K) 
+        Tensor of shape (n_samples, seq_length + K + 1) 
         where K is the number of states you keep (at least 1: the final state).
-        Each row: [x_0, x_1, ..., x_{seq_length-1}, s_1, ..., s_K]
+        Each row: [x_0, x_1, ..., x_{seq_length-1}, s_0, s_1, ..., s_K]
           - x_i in [0, n-1]
           - s_j in [n, 2n-1] are states
     """
     if seed is not None:
         random.seed(seed)
+        np.random.seed(seed)
         torch.manual_seed(seed)
 
     # Step 1: Generate random input symbols
@@ -281,25 +463,36 @@ def cot_full_Cn(seq_length, n, n_samples=1,
                                         n_samples=n_samples,
                                         p=p,
                                         seed=seed)
-        else:
+        elif p == 0.:
             inputs = sample_cn_inputs(seq_length=seq_length,
                                 n=n,
                                 n_samples=n_samples,
                                 tv_frac=p,
                                 preferred=None,
                                 seed=seed)
+        else:
+            inputs = sample_cn_inputs_sum_biased(seq_length=seq_length,
+                                        n=n,
+                                        n_samples=n_samples,
+                                        p=p,
+                                        seed=seed)
     else:
         if n == 2:
             # just bias the probability of 0 vs 1
             inputs = sample_biased_01_inputs(seq_length=seq_length,
                                         n_samples=n_samples,
                                         p=p)
-        else:
+        elif p == 0.:
             inputs = sample_cn_inputs(seq_length=seq_length,
                                 n=n,
                                 n_samples=n_samples,
                                 tv_frac=p,
                                 preferred=None)
+        else:
+            inputs = sample_cn_inputs_sum_biased(seq_length=seq_length,
+                                        n=n,
+                                        n_samples=n_samples,
+                                        p=p)
 
     # Step 2: Compute partial sums (states)
     #   states[i, t] is the state after reading inputs[i, :t+1].
@@ -319,30 +512,43 @@ def cot_full_Cn(seq_length, n, n_samples=1,
     # By default, we’d produce all states. Let’s call that full_states = states
     # Then we apply the chosen curriculum.
     if curriculum_type == 'none':
-        # Keep only the final state for each row.
-        # shape => (n_samples, 1)
-        states = states[:, -1:].clone()
-
+        if not padded_input:
+            # Keep only the final state for each row.
+            # shape => (n_samples, 1)
+            states = states[:, -1:].clone()
+        else:
+            # Padded input: replace all but final state with a special token -1
+            states[:, :-1] = -1
     elif curriculum_type == 'left':
         # Remove the first (stage - 1) states, but keep the rest (including final)
         # We must make sure that the final state is always kept.
         keep_start = min(max(stage - 1, 0), seq_length - 1)
-        states = states[:, keep_start:]
+        if not padded_input or (stage == seq_length + 1):
+            # Remove the first (stage - 1) states, but keep the rest (including final)
+            states = states[:, keep_start:]
+        else:
+            states[:, :keep_start] = -1
 
     elif curriculum_type == 'right':
         # Keep from 0 up to the last (stage - 1) states removed, but must keep final state
         # i.e. keep states[:, : seq_length - (stage-1)], then re-append final
-        if stage <= seq_length:
-            # keep states up to (seq_length - stage), then keep the final
-            # (which is states[:, -1])
-            subset = states[:, :-stage]
-            final_state = states[:, -1:].clone()  # shape (n_samples, 1)
-            # So we basically remove the states in the range [seq_length-(stage-1), seq_length-1),
-            # but re-add the last one
-            states = torch.cat([subset, final_state], dim=1)
+        if not padded_input or (stage == seq_length + 1):
+            if stage <= seq_length:
+                # keep states up to (seq_length - stage), then keep the final
+                # (which is states[:, -1])
+                subset = states[:, :-stage]
+                final_state = states[:, -1:].clone()  # shape (n_samples, 1)
+                # So we basically remove the states in the range [seq_length-(stage-1), seq_length-1),
+                # but re-add the last one
+                states = torch.cat([subset, final_state], dim=1)
+            else:
+                # If stage is bigger than seq_length, we only keep final
+                states = states[:, -1:].clone()
         else:
-            # If stage is bigger than seq_length, you'd effectively keep only final
-            states = states[:, -1:].clone()
+            if stage <= seq_length:
+                states[:, seq_length - stage:-1] = -1
+            else:
+                states[:, :-1] = -1
     elif curriculum_type == "random_order":
         # Remove the first (stage - 1) tokens from positions defined by remove_order.
         for i in range(stage-1):
@@ -358,12 +564,19 @@ def cot_full_Cn(seq_length, n, n_samples=1,
     elif curriculum_type == 'linear_composition':
         # make sure stage is at most seq_length
         stage = min(stage, seq_length)
-        states = states[:, stage-1::stage]
+        if not padded_input:
+            states = states[:, stage-1::stage]
+        else:
+            masked = torch.ones_like(states) * -1
+            masked[:, stage-1::stage] = states[:, stage-1::stage]
+            states = masked
     else:
         raise ValueError(f"Unknown curriculum_type={curriculum_type}")
 
-    # Finally, we concatenate the inputs with the (possibly truncated) states
-    data = torch.cat([inputs, states], dim=1)  # shape = (n_samples, seq_length + #states_kept)
+    # Finally, we concatenate the inputs with the (possibly truncated) states and we also include the starting state
+    # data = torch.cat([inputs, states], dim=1)  # shape = (n_samples, seq_length + #states_kept)
+    start_state = torch.full((n_samples, 1), n, dtype=torch.long)  # starting state is 0 mapped to n
+    data = torch.cat([inputs, start_state, states], dim=1)
 
     return data
 
@@ -610,13 +823,14 @@ class FreshSlidingWindowDataset(IterableDataset):
                 yield x, y
 
 class FullContextDataset(IterableDataset):
-    def __init__(self, T, k=42, stage=1, curriculum_type='none', _type='sparse_parity', p_bias=0.5, remove_order=None):
+    def __init__(self, T, k=42, stage=1, curriculum_type='none', _type='sparse_parity', p_bias=0.5, remove_order=None, padded_input=False):
         self.T = T     # Desired simulation time.
         self.k = k
         self.stage = stage
         self.curriculum_type = curriculum_type
         self.type = _type
         self.p_bias = p_bias
+        self.padded_input = padded_input
 
         if self.curriculum_type == 'random_order' and remove_order is None:
             # generate a random permutation of the sequence indices
@@ -645,7 +859,7 @@ class FullContextDataset(IterableDataset):
             elif self.type.startswith('full_C'):
                 states_n = int(self.type[6:])
                 full_seq = cot_full_Cn(self.T, states_n, n_samples=1, stage=self.stage, 
-                                       curriculum_type=self.curriculum_type, p=self.p_bias, remove_order=self.remove_order, seed=None)
+                                       curriculum_type=self.curriculum_type, p=self.p_bias, remove_order=self.remove_order, seed=None, padded_input=self.padded_input)
                 eos_token = 2*states_n 
             elif self.type.startswith('grid_world'):
                 states_n = int(self.type[10:])
@@ -656,6 +870,11 @@ class FullContextDataset(IterableDataset):
                 full_seq = cot_full_Sn(self.T, states_n, n_samples=1, stage=self.stage, 
                                        curriculum_type=self.curriculum_type, p=self.p_bias, remove_order=self.remove_order, seed=None)
                 eos_token = math.factorial(states_n) + 4
+            elif self.type == 'graph_connectivity':
+                full_seq = cot_full_cycle_connectivity(self.T, n_samples=1, stage=self.stage,
+                                                       curriculum_type=self.curriculum_type, seed=None)
+                eos_token = 2 * 2 * self.T + 3 + 2  # 2*total_nodes + 3 (seperators) + 2 (label)
+            
 
             # Remove the batch dimension.
             full_seq = full_seq.squeeze(0)
@@ -665,11 +884,25 @@ class FullContextDataset(IterableDataset):
 
             x = full_seq[:-1]
             y = full_seq[1:].clone()
+            # replace the -1 tokens in x with a padded token (EOS+1)
+            x[x == -1] = eos_token + 1
 
             # mask out the inputs
-            y[:self.T-1] = -1
+            if self.type == 'graph_connectivity':
+                y[:8*self.T + 1] = -1
+            else:
+                y[:self.T] = -1
             
             yield x, y
+
+
+# # draw one sample from FullContextDataset for testing
+# if __name__ == "__main__":
+#     dataset = FullContextDataset(T=10, stage=3, curriculum_type='right', _type='full_C2', padded_input=True)
+#     iterator = iter(dataset)
+#     x, y = next(iterator)
+#     print("x:", x)
+#     print("y:", y)
 
 def fourier_coefficients(f, n, inputs=None, device='cpu', max_order=3):
     # Generate all possible inputs in {-1, +1}^n
@@ -1040,15 +1273,6 @@ class ArityFinder:
         """
         if floor == ceil:
             return floor
-        # elif floor == ceil - 1:
-        #     mask = (self.indices >= ceil)
-        #     self.linear.weight.data[self.neuron] *= mask
-        #     predictions = self.predict()
-        #     self.linear.weight.data[self.neuron] = self.old_weights
-        #     if (predictions == self.predictions).all():
-        #         return ceil
-        #     else:
-        #         return floor
 
         midpoint = (floor + ceil + 1) // 2
         mask = (self.indices >= midpoint)

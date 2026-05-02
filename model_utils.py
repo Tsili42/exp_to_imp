@@ -1,8 +1,12 @@
 import torch
+import torch.nn as nn
 from torch.functional import F
 from transformers import GPT2Config, GPTNeoXConfig, GPT2LMHeadModel, GPTNeoXForCausalLM
+from transformers.activations import NewGELUActivation
+from transformers.modeling_outputs import CausalLMOutputWithCrossAttentions
 import numpy as np
 import math
+
 
 def get_model(args):
     if args.model_type == 'gpt2':
@@ -11,33 +15,38 @@ def get_model(args):
         TFModel = GPTNeoXForCausalLM
     else:
         raise ValueError(f"Unknown model type: {args.model_type}")
+    if args.padded_input:
+        extra_token = 1
+    else:
+        extra_token = 0
     # if mlp_width is None, set it to d_embd * 4
     if args.mpl_width is None:
         args.mpl_width = args.d_embd * 4
     if args.task.startswith('full_C'):
         states_n = int(args.task[6:])
         if args.curr_type == 'none':
-            # if no curriculum, context length equal to T+1
-            context_len = args.T+1
+            # if no curriculum, context length equal to T+2
+            context_len = args.T+2
         else:
-            # if curriculum, context length equal to 2*T
-            context_len = 2 * args.T
+            # if curriculum, context length equal to 2*T + 1
+            context_len = 2 * args.T + 1
         
         if args.model_type == 'gpt2':
             model_config = GPT2Config(
-                vocab_size=2*states_n+1,    # Add 1 for the EOS token
-                n_positions=context_len,   # Transformer sees sequences of length T or 2*T
+                vocab_size=2*states_n+1+extra_token,    # Add 1 for the EOS token
+                n_positions=context_len,   # Transformer sees sequences of length context_len
                 n_embd=args.d_embd,   # Model embedding dimension
                 n_layer=args.depth,   # Number of transformer blocks
                 n_head=args.n_heads,   # Number of attention heads
                 n_inner=args.mpl_width,  # Feedforward layer size
                 activation_function="gelu_new",
                 eos_token_id=2*states_n,
-                seed=args.seed
+                seed=args.seed,
+                # tie_word_embeddings=args.tied_embeddings
             )
         else:  # gpt_neox
             model_config = GPTNeoXConfig(
-                vocab_size=2*states_n+1,
+                vocab_size=2*states_n+1+extra_token,
                 hidden_size=args.d_embd,
                 num_hidden_layers=args.depth,
                 num_attention_heads=args.n_heads,
@@ -111,16 +120,16 @@ def get_model(args):
         # number of states equal to perm_n factorial
         states_n = math.factorial(perm_n)
         if args.curr_type == 'none':
-            # if no curriculum, context length equal to T
-            context_len = args.T+1
+            # if no curriculum, context length equal to T+2
+            context_len = args.T+2
         else:
-            # if curriculum, context length equal to 2*T
-            context_len = 2 * args.T
+            # if curriculum, context length equal to 2*T + 1
+            context_len = 2 * args.T + 1
         
         if args.model_type == 'gpt2':
             model_config = GPT2Config(
-                vocab_size=states_n+5,   # 4 permutation actions: 0, 1, 2, 3
-                n_positions=context_len,   # Transformer sees sequences of length 2*T
+                vocab_size=states_n+5+extra_token,   # 4 permutation actions: 0, 1, 2, 3
+                n_positions=context_len,   # Transformer sees sequences of length context_len
                 n_embd=args.d_embd,   # Model embedding dimension
                 n_layer=args.depth,   # Number of transformer blocks
                 n_head=args.n_heads,   # Number of attention heads
@@ -131,7 +140,7 @@ def get_model(args):
             )
         else:  # gpt_neox
             model_config = GPTNeoXConfig(
-                vocab_size=states_n+5,
+                vocab_size=states_n+5+extra_token,
                 hidden_size=args.d_embd,
                 num_hidden_layers=args.depth,
                 num_attention_heads=args.n_heads,
@@ -143,6 +152,41 @@ def get_model(args):
                 rotary_emb_base=10000.0,
                 tie_word_embeddings=False,
                 eos_token_id=states_n+4,
+                use_cache=True
+            )
+    elif args.task == 'graph_connectivity':
+        if args.curr_type == 'none':
+            # if no curriculum, context length equal to input+1
+            context_len = 8*args.T + 3
+        else:
+            # if curriculum, context length equal to 9*T + 4
+            context_len = 8*args.T + 2 + args.T + 1 + 1  
+        if args.model_type == 'gpt2':
+            model_config = GPT2Config(
+                vocab_size=4*args.T+6+extra_token,    
+                n_positions=context_len,   # Transformer sees sequences of length context_len
+                n_embd=args.d_embd,   # Model embedding dimension
+                n_layer=args.depth,   # Number of transformer blocks
+                n_head=args.n_heads,   # Number of attention heads
+                n_inner=args.mpl_width,  # Feedforward layer size
+                activation_function="gelu_new",
+                eos_token_id=4*args.T+5,
+                seed=args.seed
+            )
+        else:  # gpt_neox
+            model_config = GPTNeoXConfig(
+                vocab_size=4*args.T+6+extra_token,
+                hidden_size=args.d_embd,
+                num_hidden_layers=args.depth,
+                num_attention_heads=args.n_heads,
+                intermediate_size=args.mpl_width,
+                max_position_embeddings=context_len,
+                hidden_act="gelu",
+                layer_norm_eps=1e-5,
+                rotary_pct=1.0,
+                rotary_emb_base=10000.0,
+                eos_token_id=4*args.T+5,
+                tie_word_embeddings=False,
                 use_cache=True
             )
 
@@ -157,7 +201,10 @@ def generate(
     temperature=1.0, 
     do_sample=False, 
     top_k=None,
-    return_logprobs=False
+    return_logprobs=False,
+    curr='left',
+    stage=1,
+    padded_token=None
 ):
     """
     Generate sequences until EOS token is encountered.
@@ -170,7 +217,9 @@ def generate(
         do_sample: Whether to sample or take most likely token
         top_k: If not None, use top-k filtering
         return_logprobs: If True, also return log probabilities
-
+        curr: Curriculum type. If input is padded, curriculum type affects where we append special tokens at inference.
+        stage: Current stage of the curriculum. Affects how many special tokens to append at inference.
+        padded_token: The special token used for padding during generation.
     Returns:
         If return_logprobs=False:
             torch.Tensor: Generated token indices
@@ -179,6 +228,7 @@ def generate(
     """
     # Track which sequences are still active (haven't generated EOS)
     batch_size = idx.size(0)
+    seq_len = idx.size(1) - 1
     active = torch.ones(batch_size, dtype=torch.bool, device=idx.device)
     eos_token = model.config.eos_token_id
     
@@ -187,7 +237,7 @@ def generate(
         # For log probs of selected tokens
         log_probs_list = []
     
-    for _ in range(max_new_tokens):
+    for j in range(max_new_tokens):
         # Process only active sequences
         active_indices = torch.nonzero(active, as_tuple=True)[0]
         if len(active_indices) == 0:
@@ -195,8 +245,16 @@ def generate(
 
         # Extract active sequences
         idx_active = idx.index_select(0, active_indices)
+
+        # append stage - 1 special tokens at the end of the input if generating with right curriculum and we are at the step to do so
+        if (j == seq_len - stage) and curr == 'right' and stage > 1:
+            special_tokens = torch.full((idx_active.size(0), stage - 1), padded_token, dtype=idx.dtype, device=idx.device)
+            # print('Padded tokens shape:', special_tokens.shape)
+            idx_active = torch.cat([idx_active, special_tokens], dim=1)
+            # print(f'Generating with right curriculum, appended {stage - 1} special tokens at step {j}')
+            # print('New input:', idx_active[:2, :])
         
-        # # Crop if needed
+        # Crop if needed
         if model.config.model_type == 'gpt2':
             if idx_active.size(1) > model.config.n_positions:
                 idx_cond = idx_active[:, -model.config.n_positions:]
@@ -211,7 +269,10 @@ def generate(
             raise ValueError(f"Unknown model type: {model.config.model_type}")
 
         # Forward pass
+        # print('Generation step {}: first input sequence is {}'.format(j, idx_cond[0,:]))
         output = model(input_ids=idx_cond)
+        # print('Model positional embeddings used:', model.base_model.config.max_position_embeddings if hasattr(model.base_model.config, 'max_position_embeddings') else model.base_model.config.n_positions)
+        # print('Norm of positional embeddings for the T+1 position', torch.linalg.norm(model.transformer.wpe.weight[seq_len, :]).item())
         logits = output.logits[:, -1, :] / temperature  # Shape: [active_batch_size, vocab_size]
 
         # Apply top_k
@@ -225,6 +286,9 @@ def generate(
             idx_next = torch.multinomial(probs, num_samples=1)
         else:
             _, idx_next = torch.topk(probs, k=1, dim=-1)
+        
+        # if j == seq_len - stage and curr == 'right' and stage > 1:
+        #     print('Generated tokens at step {}: {}'.format(j, idx_next.squeeze(-1)))
             
         # If returning stats, store log probs and logits
         if return_logprobs:
@@ -247,11 +311,24 @@ def generate(
         active[active_indices[eos_mask]] = False
 
         # Create new sequences with generated tokens
-        new_idx = torch.zeros((batch_size, idx.size(1) + 1), dtype=idx.dtype, device=idx.device)
-        new_idx.fill_(eos_token)  # Fill with padding (EOS) by default
-        new_idx[:, :-1] = idx     # Copy existing tokens
-        new_idx[active_indices, -1] = idx_next.squeeze(-1)  # Add new tokens only for active sequences
-        idx = new_idx
+        if (j == seq_len - stage) and curr == 'right' and stage > 1:
+            # we add all the new tokens (special tokens + new one generated token)
+            new_idx = torch.zeros((batch_size, idx.size(1) + stage), dtype=idx.dtype, device=idx.device)
+            # print('Shape of new idx (at step {}):'.format(j), new_idx.shape)
+            new_idx.fill_(eos_token)  # Fill with padding (EOS) by default
+            new_idx[:, :-stage] = idx     # Copy existing tokens
+            # Add special tokens for active sequences
+            new_idx[active_indices, -stage:-1] = padded_token
+            new_idx[active_indices, -1] = idx_next.squeeze(-1)  # Add new generated token
+            idx = new_idx
+        else:
+            # default case: just add the new generated token
+            new_idx = torch.zeros((batch_size, idx.size(1) + 1), dtype=idx.dtype, device=idx.device)
+            # print('Shape of new idx:', new_idx.shape)
+            new_idx.fill_(eos_token)  # Fill with padding (EOS) by default
+            new_idx[:, :-1] = idx     # Copy existing tokens
+            new_idx[active_indices, -1] = idx_next.squeeze(-1)  # Add new tokens only for active sequences
+            idx = new_idx
 
     if return_logprobs:
         # Stack all collected statistics
@@ -266,20 +343,33 @@ def generate(
         return idx
 
 @torch.no_grad()
-def evaluate_model(model, loader, T: int, verbose=False, return_len=False, temperature=1.0, do_sample=False):
+def evaluate_model(model, loader, T: int, verbose=False, return_len=False, temperature=1.0, do_sample=False, task_type='automaton', padded_input=False, stage=1, curr='left'):
     model.eval()
     eos_id = model.config.eos_token_id
     correct, total, lengths = 0, 0, []
-    for _ in range(10):
+    for _ in range(5):
         inputs, targets = next(loader)
         inputs, targets = inputs.to(model.device), targets.to(model.device)
         
         # Generate predictions
-        autoregressive_out = generate(model, inputs[:, :T], max_new_tokens=10*T+1,
-                                      temperature=temperature, do_sample=do_sample)
-        # autoregressive_out = torch.randint_like(targets, high=eos_id+1, low=0)
-        # if verbose:
-        #     print('predicted sequence', autoregressive_out, 'target sequence', targets)
+        if task_type == 'automaton':
+            if not padded_input or stage == T+1:
+                autoregressive_out = generate(model, inputs[:, :T+1], max_new_tokens=10*T+1, # index by T+1 in order to include the starting state
+                                            temperature=temperature, do_sample=do_sample)
+            elif curr == 'left':
+                autoregressive_out = generate(model, inputs[:, :T+stage], max_new_tokens=10*T+1, 
+                                            temperature=temperature, do_sample=do_sample)
+            elif curr == 'right':
+                autoregressive_out = generate(model, inputs[:, :T+1], max_new_tokens=10*T+1, 
+                                            temperature=temperature, do_sample=do_sample,
+                                            curr=curr, stage=stage,
+                                            padded_token=model.config.eos_token_id+1)
+        elif task_type == 'graph_connectivity':
+            autoregressive_out = generate(model, inputs[:, :8*T+2], max_new_tokens=10*T+1, 
+                                        temperature=temperature, do_sample=do_sample)
+        # autoregressive_out = torch.randint_like(targets, high=eos_id+1, low=0) # for debugging
+        if verbose:
+            print('predicted sequence', autoregressive_out[:5, :], 'target sequence', targets[:5, :])  
         
         # Create EOS masks and find first occurrence positions
         pred_mask = autoregressive_out == eos_id
@@ -299,16 +389,16 @@ def evaluate_model(model, loader, T: int, verbose=False, return_len=False, tempe
         target_prev_indices = torch.clamp(target_positions - 1, min=0)
         if return_len:
             lengths.append(torch.clamp(pred_positions-T, min=0))
-        if verbose:
-            print('prediction index', pred_prev_indices)
-            print('target index', target_prev_indices)
+        # if verbose:
+            # print('prediction index', pred_prev_indices)
+            # print('target index', target_prev_indices)
         
         # Gather tokens using advanced indexing
         batch_indices = torch.arange(autoregressive_out.size(0), device=model.device)
         pred = autoregressive_out[batch_indices, pred_prev_indices]
         target = targets[batch_indices, target_prev_indices]
-        if verbose:
-            print('prediction token', pred, 'target token', target)
+        # if verbose:
+            # print('prediction token', pred, 'target token', target)
         
         # Update counts
         correct += ((pred == target) & valid).sum()
@@ -317,3 +407,124 @@ def evaluate_model(model, loader, T: int, verbose=False, return_len=False, tempe
         return correct / total if total > 0 else torch.Tensor([0.0]), torch.cat(lengths, dim=0)
     else:
         return correct / total if total > 0 else torch.Tensor([0.0])
+
+class PositionMLP(torch.nn.Module):
+    """
+    Two-layer MLP mapping hidden states to vocab, matching the transformer FFN shape.
+    """
+    def __init__(self, d_model: int, d_hidden: int, init_std: float = 0.02):
+        super().__init__()
+        self.fc1 = torch.nn.Linear(d_model, d_hidden)
+        self.act = NewGELUActivation()
+        self.fc2 = torch.nn.Linear(d_hidden, d_model)
+        self.reset_parameters(init_std)
+
+    def reset_parameters(self, init_std: float):
+        torch.nn.init.normal_(self.fc1.weight, mean=0.0, std=init_std)
+        torch.nn.init.zeros_(self.fc1.bias)
+        torch.nn.init.normal_(self.fc2.weight, mean=0.0, std=init_std)
+        torch.nn.init.zeros_(self.fc2.bias)
+
+    def forward(self, h):
+        return self.fc2(self.act(self.fc1(h)))
+
+class StagewiseLMWrapper(torch.nn.Module):
+    """
+    Uses the same base model everywhere except at target_pos (0-based), where a freshly
+    initialized position-specific MLP is applied. Call reinit_stage_mlp() at each stage.
+    """
+    def __init__(self, base_model, target_pos: int):
+        super().__init__()
+        self.base_model = base_model
+        # pick lm head for GPT2 / GPTNeoX
+        if hasattr(base_model, "lm_head"):
+            self.base_head = base_model.lm_head
+        elif hasattr(base_model, "embed_out"):
+            self.base_head = base_model.embed_out
+        else:
+            raise AttributeError("Base model has no lm_head or embed_out")
+        self.target_pos = target_pos
+        self.pos_mlp = None
+        self.use_stage_mlp = False
+
+    @property
+    def config(self):
+        return self.base_model.config
+
+    @property
+    def device(self):
+        return next(self.parameters()).device
+
+    def reinit_stage_mlp(self):
+        cfg = self.base_model.config
+        d_model = cfg.n_embd if hasattr(cfg, "n_embd") else cfg.hidden_size
+        d_hidden = cfg.n_inner if hasattr(cfg, "n_inner") else cfg.intermediate_size
+        init_std = getattr(cfg, "initializer_range", 0.02)
+        self.pos_mlp = PositionMLP(d_model, d_hidden, init_std).to(self.device)
+        self.use_stage_mlp = True
+
+    def forward(self, input_ids, attention_mask=None, **kwargs):
+        if hasattr(self.base_model, "transformer"):      # GPT2
+            backbone_out = self.base_model.transformer(
+                input_ids,
+                attention_mask=attention_mask,
+                **kwargs,
+            )
+        elif hasattr(self.base_model, "gpt_neox"):        # GPTNeoX
+            backbone_out = self.base_model.gpt_neox(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                **kwargs,
+            )
+        else:
+            raise AttributeError("Unsupported backbone: expected transformer or gpt_neox")
+        hidden_states = backbone_out[0]  # (B, S, D)
+
+        if self.use_stage_mlp and self.pos_mlp is not None and self.target_pos < hidden_states.size(1):
+            left = hidden_states[:, :self.target_pos, :]
+            mid = self.pos_mlp(hidden_states[:, self.target_pos, :]).unsqueeze(1)
+            right = hidden_states[:, self.target_pos + 1:, :]
+            hidden_states = torch.cat([left, mid, right], dim=1)
+        
+        logits = self.base_head(hidden_states)
+
+        return CausalLMOutputWithCrossAttentions(
+            loss=None,
+            logits=logits,
+            past_key_values=getattr(backbone_out, "past_key_values", None),
+            hidden_states=getattr(backbone_out, "hidden_states", None),
+            attentions=getattr(backbone_out, "attentions", None),
+            cross_attentions=None,
+        )
+
+def reinit_attention_blocks(model: torch.nn.Module):
+    """
+    GPT-2-style attention reinitialization.
+    """
+    config = getattr(model, "config", None)
+    init_std = getattr(config, "initializer_range", 0.02)
+    n_layer = getattr(config, "n_layer", None)
+
+    def _init_linear(linear, std):
+        torch.nn.init.normal_(linear.weight, mean=0.0, std=std)
+        if linear.bias is not None:
+            torch.nn.init.zeros_(linear.bias)
+
+    for mod in model.modules():
+        name = mod.__class__.__name__
+
+        if name == "GPT2Attention":
+            # GPT-2: c_attn (QKV) uses unscaled init
+            _init_linear(mod.c_attn, init_std)
+
+            # GPT-2: c_proj uses scaled init
+            if n_layer is None:
+                raise ValueError("n_layer must be set in config for GPT-2 init")
+            scaled_std = init_std / math.sqrt(2 * n_layer)
+            _init_linear(mod.c_proj, scaled_std)
+
+        elif name == "GPTNeoXAttention":
+            # NeoX-style attention does NOT use GPT-2 residual scaling
+            for child in mod.modules():
+                if isinstance(child, torch.nn.Linear):
+                    _init_linear(child, init_std)
