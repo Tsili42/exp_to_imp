@@ -1,0 +1,271 @@
+{
+    "experiment_config": {
+        "name": "Right Curriculum d=25 (bipolar, hint=random, stages=12): Learning x1*x2*x3*x4*x5*x6*x7*x8*x9*x10*x11*x12",
+        "output_prefix": "results-mlp-cot",
+        "n_vars": 36,
+        "domain": "bipolar",
+        "num_reruns": 3,
+        "target_function": {
+            "type": "parity",
+            "expression": "x1*x2*x3*x4*x5*x6*x7*x8*x9*x10*x11*x12"
+        },
+        "network": {
+            "depth": 5,
+            "width": 1024,
+            "learning_rate": 0.003,
+            "batch_size": 64,
+            "lr_scheduler_step_size": null,
+            "lr_scheduler_gamma": null
+        },
+        "training": {
+            "max_epochs": 600,
+            "test_every": 1000,
+            "test_sample_size": 5000,
+            "computation_mode": "sample",
+            "compute_accuracy": true
+        },
+        "loss_distribution": {
+            "type": "right_curriculum",
+            "d": 25,
+            "curriculum_stage": 11,
+            "num_hints": 11,
+            "include_separator": false,
+            "removed_hint_mode": "random",
+            "max_hint_degree": 11,
+            "name": "Clean_d25"
+        },
+        "cases": [
+            {
+                "name": "Direct Training (uniform on x1..x25)",
+                "plot_name": "Direct",
+                "sample_distribution": {
+                    "type": "right_curriculum",
+                    "d": 25,
+                    "curriculum_stage": 11,
+                    "num_hints": 11,
+                    "include_separator": false,
+                    "removed_hint_mode": "random",
+                    "max_hint_degree": 11
+                },
+                "max_epochs": 1200
+            },
+            {
+                "name": "Full Curriculum (12 stages)",
+                "plot_name": "Curriculum",
+                "sample_distribution": {
+                    "type": "right_curriculum_full",
+                    "d": 25,
+                    "num_stages": 12,
+                    "num_hints": 11,
+                    "include_separator": false,
+                    "removed_hint_mode": "random",
+                    "max_hint_degree": 11
+                }
+            }
+        ],
+        "basis_functions": [],
+        "projection_distribution_mode": "loss",
+        "hinted_basis_functions": null,
+        "track_first_layer": false,
+        "variable_labels": [
+            "x1",
+            "x2",
+            "x3",
+            "x4",
+            "x5",
+            "x6",
+            "x7",
+            "x8",
+            "x9",
+            "x10",
+            "x11",
+            "x12",
+            "x13",
+            "x14",
+            "x15",
+            "x16",
+            "x17",
+            "x18",
+            "x19",
+            "x20",
+            "x21",
+            "x22",
+            "x23",
+            "x24",
+            "x25",
+            "h(x1)",
+            "h(x1*x2)",
+            "h(x1*..*x3)",
+            "h(x1*..*x4)",
+            "h(x1*..*x5)",
+            "h(x1*..*x6)",
+            "h(x1*..*x7)",
+            "h(x1*..*x8)",
+            "h(x1*..*x9)",
+            "h(x1*..*x10)",
+            "h(x1*..*x11)"
+        ],
+        "skip_projection_plots": true,
+        "max_wall_seconds": 28200,
+        "only_case_index": 1,
+        "only_rerun_index": 0
+    },
+    "experiment_params": {
+        "n_vars": 36,
+        "f": "x1*x2*x3*x4*x5*x6*x7*x8*x9*x10*x11*x12",
+        "depth": 5,
+        "width": 1024,
+        "lr": 0.003,
+        "bs": 64,
+        "epochs": 600,
+        "reruns": 3
+    },
+    "train_params": {
+        "max_epochs": 600,
+        "test_every": 1000,
+        "test_sample_size": 5000,
+        "computation_mode": "sample"
+    },
+    "learner_params_case_1": {
+        "target_function": {
+            "type": "BooleanFunction",
+            "expression": "x1*x2*x3*x4*x5*x6*x7*x8*x9*x10*x11*x12",
+            "n_vars": 36,
+            "domain": "bipolar"
+        },
+        "loss_distribution": {
+            "type": "RightCurriculumDistribution",
+            "n_vars": 36,
+            "domain": "bipolar",
+            "name": "Clean_d25_d25_stage11"
+        },
+        "network_depth": 5,
+        "network_width": 1024,
+        "learning_rate": 0.003,
+        "batch_size": 64,
+        "lr_scheduler_step_size": null,
+        "lr_scheduler_gamma": null,
+        "compute_accuracy": true,
+        "max_fourier_basis": 1024,
+        "projection_basis_functions": [],
+        "projection_distribution_mode": "loss",
+        "hinted_projection_basis_functions": null,
+        "track_first_layer": false,
+        "projection_sample_size": 10000,
+        "compute_projections": false,
+        "sample_distribution": {
+            "type": "RightCurriculumDistribution",
+            "n_vars": 36,
+            "domain": "bipolar",
+            "name": "RightCurriculum_d25_stage11_d25_stage11"
+        }
+    },
+    "learner_params_case_2": {
+        "target_function": {
+            "type": "BooleanFunction",
+            "expression": "x1*x2*x3*x4*x5*x6*x7*x8*x9*x10*x11*x12",
+            "n_vars": 36,
+            "domain": "bipolar"
+        },
+        "loss_distribution": {
+            "type": "RightCurriculumDistribution",
+            "n_vars": 36,
+            "domain": "bipolar",
+            "name": "Clean_d25_d25_stage11"
+        },
+        "network_depth": 5,
+        "network_width": 1024,
+        "learning_rate": 0.003,
+        "batch_size": 64,
+        "lr_scheduler_step_size": null,
+        "lr_scheduler_gamma": null,
+        "compute_accuracy": true,
+        "max_fourier_basis": 1024,
+        "projection_basis_functions": [],
+        "projection_distribution_mode": "loss",
+        "hinted_projection_basis_functions": null,
+        "track_first_layer": false,
+        "projection_sample_size": 10000,
+        "compute_projections": false,
+        "curriculum_distributions": [
+            {
+                "type": "RightCurriculumDistribution",
+                "n_vars": 36,
+                "domain": "bipolar",
+                "name": "RightCurriculum_Stage0_d25_stage0"
+            },
+            {
+                "type": "RightCurriculumDistribution",
+                "n_vars": 36,
+                "domain": "bipolar",
+                "name": "RightCurriculum_Stage1_d25_stage1"
+            },
+            {
+                "type": "RightCurriculumDistribution",
+                "n_vars": 36,
+                "domain": "bipolar",
+                "name": "RightCurriculum_Stage2_d25_stage2"
+            },
+            {
+                "type": "RightCurriculumDistribution",
+                "n_vars": 36,
+                "domain": "bipolar",
+                "name": "RightCurriculum_Stage3_d25_stage3"
+            },
+            {
+                "type": "RightCurriculumDistribution",
+                "n_vars": 36,
+                "domain": "bipolar",
+                "name": "RightCurriculum_Stage4_d25_stage4"
+            },
+            {
+                "type": "RightCurriculumDistribution",
+                "n_vars": 36,
+                "domain": "bipolar",
+                "name": "RightCurriculum_Stage5_d25_stage5"
+            },
+            {
+                "type": "RightCurriculumDistribution",
+                "n_vars": 36,
+                "domain": "bipolar",
+                "name": "RightCurriculum_Stage6_d25_stage6"
+            },
+            {
+                "type": "RightCurriculumDistribution",
+                "n_vars": 36,
+                "domain": "bipolar",
+                "name": "RightCurriculum_Stage7_d25_stage7"
+            },
+            {
+                "type": "RightCurriculumDistribution",
+                "n_vars": 36,
+                "domain": "bipolar",
+                "name": "RightCurriculum_Stage8_d25_stage8"
+            },
+            {
+                "type": "RightCurriculumDistribution",
+                "n_vars": 36,
+                "domain": "bipolar",
+                "name": "RightCurriculum_Stage9_d25_stage9"
+            },
+            {
+                "type": "RightCurriculumDistribution",
+                "n_vars": 36,
+                "domain": "bipolar",
+                "name": "RightCurriculum_Stage10_d25_stage10"
+            },
+            {
+                "type": "RightCurriculumDistribution",
+                "n_vars": 36,
+                "domain": "bipolar",
+                "name": "RightCurriculum_Stage11_d25_stage11"
+            }
+        ],
+        "sample_distribution": {
+            "type": "RightCurriculumDistribution",
+            "n_vars": 36,
+            "domain": "bipolar",
+            "name": "RightCurriculum_Stage0_d25_stage0"
+        }
+    }
+}
