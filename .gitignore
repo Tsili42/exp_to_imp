@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.ipynb_checkpoints/
+
+# Slurm logs
+outfiles/
+
+# MLP track (separate from the C2 transformer experiments tracked here)
+mlp_centered.py
+mlp_layer_by_layer_cot.py
+mlp_read_results.py
+run_mlp_experiment.sh
+results_mlp/
+
+# Other tracks not part of the C2 mixture sweeps
+exp_to_imp_transformer.py
+submit_exp_to_imp_transformer.slurm
+submit_full_context.slurm
+circuit_learning.ipynb
+plot_results.ipynb
+
+# Local editor / OS
+.DS_Store
+.vscode/
+.idea/
