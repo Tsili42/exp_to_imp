@@ -30,3 +30,5 @@ python -m looped.train --n 3 --T 25 --arch tied --loops 4 --curriculum inductive
 # Both C3 and C5, seeds 42–44, on six GPUs:
 bash looped/run_wave.sh inductive ./runs/inductive
 ```
+
+[Inductive T=25 results: all six seeds vs matched left removal](results/inductive-t25/README.md).
