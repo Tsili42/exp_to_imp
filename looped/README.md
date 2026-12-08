@@ -65,3 +65,5 @@ Each cell uses 1,024 examples per stage, and 4,096 per final condition. Final gr
 ### Recurrence-depth sweep (4, 10, 25 passes)
 
 Run `bash looped/smoke_ood.sh FRESH_DIR PASSES` and then `bash looped/run_ood.sh OUTPUT_ROOT PASSES`, with `PASSES` in `4,10,25`. Each depth uses a separate output root and report. The model has one unique transformer block in every arm, and the full requested pass count is active from the first update. As in the other experiments the residual projection initialization uses `0.02 / sqrt(2 * effective_depth)`; this scale changes with the pass count. Parameter counts and update/data budgets are matched across depths, not FLOPs. All three depths run the same twelve C3/C5 left-curriculum arms and full diagnostic panel for a comparison without changing the measurement protocol.
+
+[10-pass paired OOD study: final p sweep, fixed-distance probes and prefix/suffix perturbations](results/ood-breadth-t25-10/README.md).
