@@ -1,0 +1,86 @@
+import unittest
+
+import torch
+
+if __package__:
+    from .model import Decoder
+else:  # Direct script or unittest discover -s src/looped
+    from model import Decoder
+
+
+class DecoderTests(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(317)
+        self.cfg = dict(vocab=19, context=8, width=12, heads=3, mlp=17, loops=4,
+                        dropout=0.0)
+        self.ids = torch.tensor([[2, 3, 5, 7, 11], [1, 4, 9, 16, 6]])
+
+    def test_sharing_and_param_counts(self):
+        c = self.cfg
+        w, m = c['width'], c['mlp']
+        per_block = 4*w*w + 2*w*m + 9*w + m
+        other = (c['vocab'] + c['context']) * w + 2*w
+        for tied in (True, False):
+            with self.subTest(tied=tied):
+                net = Decoder(**c, tied=tied)
+                self.assertIs(net.wte.weight, net.lm_head.weight)
+                n = 1 if tied else c['loops']
+                self.assertEqual(len(net.blocks), n)
+                self.assertEqual(sum(p.numel() for p in net.parameters()),
+                                 other + n*per_block)
+                calls = []
+                def record_call(module, args, output):
+                    calls.append(module)
+                handles = [mod.register_forward_hook(record_call)
+                           for mod in [net.wte, net.wpe, *net.blocks]]
+                try:
+                    logits = net(self.ids)
+                finally:
+                    for h in handles:
+                        h.remove()
+                self.assertEqual(tuple(logits.shape), (*self.ids.shape, c['vocab']))
+                self.assertEqual(calls, [net.wte, net.wpe] +
+                                 [net.blocks[0 if tied else i] for i in range(c['loops'])])
+
+    def test_copied_unrolled_forward_and_backward(self):
+        a = Decoder(**self.cfg, tied=True).double()
+        b = Decoder(**self.cfg, tied=False).double()
+        for name in ('wte', 'wpe', 'ln_f'):
+            getattr(b, name).load_state_dict(getattr(a, name).state_dict())
+        for block in b.blocks:
+            block.load_state_dict(a.blocks[0].state_dict())
+        ya, yb = a(self.ids), b(self.ids)
+        torch.testing.assert_close(ya, yb, atol=1e-12, rtol=1e-10)
+        upstream = torch.randn_like(ya)
+        ya.backward(upstream)
+        yb.backward(upstream)
+        bp = dict(b.named_parameters())
+        for name, p in a.named_parameters():
+            if name.startswith('blocks.0.'):
+                suffix = name[len('blocks.0.'):]
+                expected = sum(bp[f'blocks.{i}.{suffix}'].grad for i in range(b.loops))
+            else:
+                expected = bp[name].grad
+            torch.testing.assert_close(p.grad, expected, atol=1e-12, rtol=1e-10)
+
+    def test_future_tokens_do_not_change_prefix(self):
+        net = Decoder(**self.cfg).eval()
+        changed = self.ids.clone()
+        changed[:, 3:] = (changed[:, 3:] + 1) % self.cfg['vocab']
+        with torch.no_grad():
+            y0, y1 = net(self.ids), net(changed)
+        torch.testing.assert_close(y0[:, :3], y1[:, :3], rtol=0, atol=0)
+        self.assertFalse(torch.equal(y0[:, 3:], y1[:, 3:]))
+
+    @unittest.skipUnless(torch.cuda.is_available(), 'CUDA not available')
+    def test_cuda_padded_heads_match_cpu(self):
+        cpu = Decoder(**self.cfg).eval()
+        gpu = Decoder(**self.cfg).cuda().eval()
+        gpu.load_state_dict(cpu.state_dict())
+        with torch.no_grad():
+            torch.testing.assert_close(gpu(self.ids.cuda()).cpu(), cpu(self.ids),
+                                       rtol=2e-4, atol=2e-5)
+
+
+if __name__ == '__main__':
+    unittest.main()

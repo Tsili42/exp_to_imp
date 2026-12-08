@@ -1,0 +1,146 @@
+"""Online cyclic-counter internalization. Run with `python -m looped.train`."""
+import argparse
+from bisect import bisect_right
+from contextlib import nullcontext
+import json
+import os
+from pathlib import Path
+import time
+
+import torch
+from torch.nn import functional as F
+
+from .data import batch, evaluate
+from .model import Decoder
+
+
+def stage_ends(steps, stages):
+    if steps < stages or stages < 1:
+        raise ValueError('Need at least one update per stage')
+    base, extra = divmod(steps, stages)
+    return [i * base + max(0, i - (stages - extra)) for i in range(1, stages+1)]
+
+
+def first_state_probe(model, args, stage, p, device):
+    """Accuracy of first predicted state vs exact raw sum of its input prefix."""
+    # At left stage k, the first predicted state is q_k, not necessarily q_T.
+    k = stage if args.curriculum == 'left' else (args.T if args.curriculum == 'none' or (args.curriculum == 'right' and stage == args.T) else 1)
+    g = torch.Generator(device=device).manual_seed(500000 + stage + (0 if p is None else 1000))
+    counts = torch.zeros((args.n-1)*k+1, dtype=torch.long, device=device)
+    hits = torch.zeros_like(counts)
+    for start in range(0, args.probe_examples, args.batch_size):
+        x, _, _ = batch(args.n, args.T, min(args.batch_size,args.probe_examples-start), stage, args.curriculum, device, g, p=p)
+        sums = x[:, :k].sum(-1)
+        pred = model(x[:, :args.T+1])[:, -1].argmax(-1)
+        counts.scatter_add_(0, sums, torch.ones_like(sums))
+        hits.scatter_add_(0, sums, (pred == args.n + sums.remainder(args.n)).long())
+    return {'prefix': k, 'correct_by_raw_sum': hits.tolist(), 'n_by_raw_sum': counts.tolist(), 'acc': hits.sum().item()/args.probe_examples}
+
+
+def main(a):
+    device = torch.device(a.device)
+    torch.manual_seed(a.seed)
+    if device.type == 'cuda':
+        torch.cuda.manual_seed_all(a.seed)
+    if a.precision == 'bf16' and (device.type != 'cuda' or not torch.cuda.is_bf16_supported()):
+        raise RuntimeError('bf16 training requires a bf16-capable CUDA GPU')
+    def precision():
+        return torch.autocast('cuda', torch.bfloat16) if a.precision == 'bf16' else nullcontext()
+    if min(a.batch_size,a.eval_examples,a.probe_examples,a.log_every,a.checkpoint_every) < 1:
+        raise ValueError('Counts and intervals must be positive')
+    a.out.mkdir(exist_ok=True, parents=True)
+    # Do not mix unrelated runs in a directory. Serialize only scientific config.
+    cfg = {k:v for k,v in vars(a).items() if k not in ('out','resume','stop_after','log_every','checkpoint_every')}
+    ckpt = a.out/'last.pt'
+    if not a.resume and (ckpt.exists() or (a.out/'metrics.jsonl').exists()):
+        raise ValueError('Use a fresh --out or --resume')
+    g = torch.Generator(device=device).manual_seed(10000 + a.seed)
+    context = a.T+2 if a.curriculum == 'none' else 2*a.T+1
+    model = Decoder(2*a.n+1,context,a.width,a.heads,a.mlp,a.loops,a.arch == 'tied',a.dropout).to(device)
+    def optimizer():
+        return torch.optim.AdamW(model.parameters(), lr=a.lr, betas=(0.9,0.95), weight_decay=0.01, fused=device.type=='cuda')
+    opt = optimizer()
+    stage = None
+    done = 0
+    ends = stage_ends(a.steps, a.T if a.curriculum in ('left','right') else 1)
+    run = f'C{a.n}-T{a.T}-{a.arch}{a.loops}-{a.curriculum}-s{a.seed}'
+    def emit(kind, **kw):
+        row = {'event':kind,'run':run,**kw}
+        line = json.dumps(row, allow_nan=False, separators=(',',':'))
+        print(line, flush=True)
+        with (a.out/'metrics.jsonl').open('a') as f:
+            print(line,file=f)
+    def save():
+        tmp = ckpt.with_suffix('.tmp')
+        torch.save(dict(cfg=cfg, model=model.state_dict(), opt=opt.state_dict(), done=done, stage=stage,
+                        data_rng=g.get_state(), cpu_rng=torch.get_rng_state(),
+                        cuda_rng=torch.cuda.get_rng_state(device) if device.type=='cuda' else None), tmp)
+        os.replace(tmp,ckpt)
+    if a.resume:
+        s = torch.load(ckpt, map_location='cpu', weights_only=True)
+        if s['cfg'] != cfg:
+            raise ValueError('Checkpoint configuration mismatch')
+        model.load_state_dict(s['model']); opt.load_state_dict(s['opt'])
+        g.set_state(s['data_rng']); torch.set_rng_state(s['cpu_rng'])
+        if device.type=='cuda':
+            torch.cuda.set_rng_state(s['cuda_rng'], device)
+        stage, done = s['stage'], s['done']
+        del s
+    emit('setup',config=cfg,done=done,parameters=sum(p.numel() for p in model.parameters()),
+         torch_version=str(torch.__version__),cuda=torch.version.cuda,
+         hardware=torch.cuda.get_device_name(device) if device.type=='cuda' else 'cpu',
+         commit=os.getenv('SOURCE_REVISION'))
+    bucket = torch.zeros((),device=device); batches = 0; start_time=time.monotonic()
+    while done < a.steps and (a.stop_after is None or done < a.stop_after):
+        new_stage = bisect_right(ends,done)+1
+        if new_stage != stage:
+            if stage is not None: opt = optimizer()
+            stage = new_stage
+            emit('stage',step=done,stage=stage)
+        x,y,_ = batch(a.n,a.T,a.batch_size,stage,a.curriculum,device,g)
+        opt.zero_grad(set_to_none=True)
+        with precision():
+            logits = model(x)
+            loss = F.cross_entropy(logits.flatten(0,1), y.reshape(-1), ignore_index=-1)
+        loss.backward(); opt.step()
+        done += 1
+        bucket += loss.detach(); batches += 1
+        if done % a.log_every == 0 or done == 1 or done in ends or done == a.stop_after:
+            mean = bucket.item()/batches
+            elapsed = time.monotonic()-start_time
+            emit('train',step=done,stage=stage,mean_ce=mean,lr=opt.param_groups[0]['lr'],
+                 steps_per_second=batches/elapsed,
+                 peak_gib=torch.cuda.max_memory_allocated(device)/2**30 if device.type=='cuda' else None)
+            bucket.zero_(); batches=0; start_time=time.monotonic()
+        if done in ends:
+            model.eval()
+            with torch.no_grad(),precision():
+                probes = {name:first_state_probe(model,a,stage,p,device) for name,p in [('id',None),('ood',0.8)]}
+            emit('probe',step=done,stage=stage,**probes)
+            model.train()
+        if done % a.checkpoint_every == 0 or done in ends or done == a.stop_after: save()
+    if done < a.steps:
+        emit('paused',step=done); return
+    model.eval()
+    with torch.no_grad(), precision():
+        scores = {name:evaluate(model,a.n,a.T,stage,a.curriculum,device,seed=900000+i,
+                                examples=a.eval_examples,batch_size=a.batch_size,p=p)
+                  for i,(name,p) in enumerate([('id',None),('ood',0.8)])}
+    emit('final',step=done,stage=stage,examples_per_distribution=a.eval_examples,**scores)
+
+
+def parse():
+    p=argparse.ArgumentParser(description=__doc__)
+    for name,typ,default in [('n',int,5),('T',int,15),('seed',int,42),('steps',int,50000),('width',int,512),
+                             ('heads',int,128),('mlp',int,2048),('loops',int,4),('batch-size',int,128),('lr',float,3e-4),
+                             ('dropout',float,.1),('eval-examples',int,4096),('probe-examples',int,1024),
+                             ('log-every',int,500),('checkpoint-every',int,5000),('stop-after',int,None)]:
+        p.add_argument('--'+name,type=typ,default=default)
+    p.add_argument('--arch', choices=['tied','untied'],default='tied')
+    p.add_argument('--curriculum', choices=['left','right','none','cot'],default='left')
+    p.add_argument('--precision',choices=['bf16','fp32'],default='bf16'); p.add_argument('--device',default='cuda')
+    p.add_argument('--out',type=Path,required=True); p.add_argument('--resume',action='store_true')
+    return p.parse_args()
+
+if __name__ == '__main__':
+    main(parse())

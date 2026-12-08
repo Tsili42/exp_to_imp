@@ -1,0 +1,114 @@
+"""Online unpadded C_n tasks: symbol x, state q_i = n + sum(x[:i]) % n, EOS = 2*n."""
+
+import torch
+
+
+CURRICULA = ('left', 'right', 'none', 'cot')
+
+
+def _check(n, T, stage, curriculum):
+    if n < 2 or T < 1 or not 1 <= stage <= T:
+        raise ValueError('expected n >= 2, T >= 1 and 1 <= stage <= T')
+    if curriculum not in CURRICULA:
+        raise ValueError(f'unknown curriculum {curriculum!r}; expected one of {CURRICULA}')
+
+
+def _symbols(n, T, B, device, generator, p):
+    if B < 1:
+        raise ValueError('batch size must be positive')
+    if p is None:
+        return torch.randint(n, (B, T), device=device, generator=generator)
+    if not 0 <= p <= 1:
+        raise ValueError('p must be a probability')
+    # Each symbol is the sum of n-1 independent Bernoulli draws.
+    return (torch.rand((B, T, n - 1), device=device, generator=generator) < p).sum(-1)
+
+
+def batch(n, T, B, stage, curriculum, device, generator, p=None):
+    """Return (x, y, final_token), all long tensors, shapes [B,L], [B,L], [B].
+
+    x starts with T symbols then q_0=n. Left exposes q_stage..q_T, right
+    exposes q_1..q_(T-stage),q_T; cot always exposes all, none only q_T.
+    y is shifted one position, with symbol and q_0 targets masked to -1,
+    and ends in EOS. p=None selects uniform ID, else Binomial(n-1,p).
+    Pass a device-local torch.Generator to draw independent matched streams.
+    """
+    _check(n, T, stage, curriculum)
+    symbols = _symbols(n, T, B, device, generator, p)
+    states = symbols.cumsum(1).remainder_(n).add_(n)
+    final = states[:, -1]
+    if curriculum == 'left':
+        trace = states[:, stage - 1:]
+    elif curriculum == 'right':
+        trace = torch.cat((states[:, :T - stage], states[:, -1:]), dim=1)
+    elif curriculum == 'none':
+        trace = states[:, -1:]
+    else:
+        trace = states
+    x = torch.cat((symbols, symbols.new_full((B, 1), n), trace), dim=1)
+    y = torch.empty_like(x)
+    y[:, :T] = -1
+    y[:, T:-1] = trace
+    y[:, -1] = 2 * n
+    return x, y, final
+
+
+@torch.no_grad()
+def evaluate(model, n, T, stage, curriculum, device, seed, examples=640, batch_size=128, p=None):
+    """Greedy decode from symbols + q_0 (never from teacher states).
+
+    model(tokens) must return logits [B,L,V] or an object with .logits;
+    model.context or config.n_positions/max_position_embeddings sets the
+    sliding window (default 2*T+1, the full-CoT input length).
+
+    paper_acc: final token immediately before *first* EOS matches q_T.
+    As in upstream model_utils.evaluate_model, immediate EOS can score if
+    q_0==q_T; no EOS within 10*T+1 new tokens always scores zero.
+    first_acc: first new token matches q_T. strict_acc: q_T then EOS.
+    mean_emitted_length counts new tokens including first EOS, or the cap
+    if no EOS. eos_rate is the fraction emitting EOS before/at the cap.
+    All metrics use the full denominator, not just completed examples.
+    """
+    _check(n, T, stage, curriculum)
+    if examples < 1 or batch_size < 1:
+        raise ValueError('examples and batch_size must be positive')
+    cfg = getattr(model, 'config', None)
+    ctx = getattr(model, 'context', None) or getattr(cfg, 'n_positions', None) or getattr(cfg, 'max_position_embeddings', 2*T+1)
+    gen = torch.Generator(device=device).manual_seed(seed)
+    eos, cap = 2*n, 10*T+1
+    # Device counters, transferred to host once at the end.
+    totals = torch.zeros(5, device=device, dtype=torch.long)
+    was_training = model.training
+    model.eval()
+    try:
+        for start in range(0, examples, batch_size):
+            B = min(examples - start, batch_size)
+            symbols = _symbols(n, T, B, device, gen, p)
+            final = symbols.sum(1).remainder_(n).add_(n)
+            window = torch.cat((symbols, symbols.new_full((B, 1), n)), dim=1)
+            for j in range(cap):
+                window = window[:, -ctx:]
+                pred = model(window)
+                logits = getattr(pred, 'logits', pred)
+                nxt = logits[:, -1].argmax(-1)
+                del logits, pred
+                done = nxt == eos
+                pre_eos_ok = done & (window[:, -1] == final)
+                totals[0] += pre_eos_ok.sum()
+                if j == 1:
+                    totals[1] += pre_eos_ok.sum()
+                if j == 0:
+                    totals[2] += (nxt == final).sum()
+                totals[3] += len(nxt)
+                totals[4] += done.sum()
+                # Select survivors only once, avoiding wasted model forwards on
+                # finished rows. Every survivor is still at the same time step.
+                keep = (~done).nonzero(as_tuple=True)[0]
+                if not len(keep):
+                    break
+                window = torch.cat((window, nxt[:, None]), dim=1).index_select(0, keep)
+                final = final.index_select(0, keep)
+    finally:
+        model.train(was_training)
+    keys = ('paper_acc', 'strict_acc', 'first_acc', 'mean_emitted_length', 'eos_rate')
+    return {key: value / examples for key, value in zip(keys, totals.tolist())}
