@@ -92,3 +92,5 @@ Regional plots: [C3, p=0.2](region-c3-p2.svg) Â· [C3, p=0.8](region-c3-p8.svg) Â
 From the repository root, run `python -m looped.report_ood RUN_ROOT OUTPUT_DIR`. Input is one complete log per run, either top-level `*.jsonl` files or nested `metrics.jsonl`. Smoke paths and seed 88 are ignored. Errors on missing or duplicate run/condition/step prevent partial grids from being reported as complete.
 
 Shared test draws make arm comparisons matched, but the three training seeds per counter are the replication units. Stage comparisons involve different checkpoints, target lengths, and input laws; these behavioral probes alone do not establish an internal algorithm or isolate a cause of failure.
+
+[Uniform-training-only learning curves: 10 passes, T=25, C3/C5 (PDF and plot data)](uniform-training-curves/README.md).
