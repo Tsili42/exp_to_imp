@@ -3,11 +3,12 @@
 # Optional $OOD_TRANSFER directory: export final inference-only states there (private scratch).
 set -euo pipefail
 export OMP_NUM_THREADS=1
-root=${1:?output directory}; mkdir -p "$root"
+root=${1:?output directory}; loops=${2:-4}; mkdir -p "$root"
+case "$loops" in 4|10|25) ;; *) echo "expected 4, 10 or 25 passes" >&2; exit 2;; esac
 run_one() {
-  local n=$1 seed=$2 law=$3 gpu=$4 dir="$root/c$1-s$2-$3"
+  local n=$1 seed=$2 law=$3 gpu=$4 dir="$root/c$1-s$2-$3-L${loops}"
   mkdir -p "$dir"; local resume=(); [[ ! -f "$dir/last.pt" ]] || resume=(--resume)
-  CUDA_VISIBLE_DEVICES=$gpu python -u -m looped.train --n "$n" --T 25 --arch tied --layers-per-loop 1 --loops 4 \
+  CUDA_VISIBLE_DEVICES=$gpu python -u -m looped.train --n "$n" --T 25 --arch tied --layers-per-loop 1 --loops "$loops" \
     --curriculum left --train-distribution "$law" --ood-diagnostics --seed "$seed" --out "$dir" "${resume[@]}" \
     | awk '/"event":"(setup|stage|bias_sweep|final)"/ {print; fflush()}'
   python - "$dir" "${OOD_TRANSFER:-}" <<'PY'

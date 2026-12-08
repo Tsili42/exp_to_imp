@@ -42,6 +42,23 @@ class DecoderTests(unittest.TestCase):
                 self.assertEqual(calls, [net.wte, net.wpe] +
                                  [net.blocks[0 if tied else i] for i in range(c['loops'])])
 
+    def test_one_block_more_passes_no_more_parameters(self):
+        counts = []
+        for depth in (4, 10, 25):
+            net = Decoder(**dict(self.cfg, loops=depth)).eval()
+            calls = []
+            handle = net.blocks[0].register_forward_hook(lambda m, args, output: calls.append(m))
+            try:
+                logits = net(self.ids)
+                logits.square().mean().backward()
+            finally:
+                handle.remove()
+            self.assertEqual(len(net.blocks), 1)
+            self.assertEqual(calls, [net.blocks[0]] * depth)
+            self.assertTrue(all(p.grad is not None and torch.isfinite(p.grad).all() for p in net.blocks[0].parameters()))
+            counts.append(sum(p.numel() for p in net.parameters()))
+        self.assertEqual(len(set(counts)), 1)
+
     def test_copied_unrolled_forward_and_backward(self):
         a = Decoder(**self.cfg, tied=True).double()
         b = Decoder(**self.cfg, tied=False).double()

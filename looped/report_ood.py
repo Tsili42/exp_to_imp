@@ -113,16 +113,17 @@ def load_run(path):
     n, arm, seed = cfg['n'], cfg['train_distribution'], cfg['seed']
     cell = (n, arm, seed)
     check(cell in CELLS, f'unexpected {cell}')
-    expected = dict(T=25, ood_diagnostics=True, curriculum='left', loops=4, layers_per_loop=1, arch='tied')
-    check(all(cfg[k] == v for k, v in expected.items()), 'not tied 1x4 left T25 diagnostics')
+    check(cfg['loops'] in (4, 10, 25), 'expected 4, 10 or 25 passes')
+    expected = dict(T=25, ood_diagnostics=True, curriculum='left', layers_per_loop=1, arch='tied')
+    check(all(cfg[k] == v for k, v in expected.items()), 'not a single tied block with left T25 diagnostics')
     check(len({r['run'] for r in rows}) == 1, 'multiple run names')
     check(setups[0]['done'] == 0 and all(s['config'] == cfg and s['unique_blocks'] == 1 and
-          s['unrolled_depth'] == 4 for s in setups), 'invalid architecture or resume configuration')
+          s['unrolled_depth'] == cfg['loops'] for s in setups), 'invalid architecture or resume configuration')
     steps, eval_n, probe_n = (cfg[k] for k in ('steps', 'eval_examples', 'probe_examples'))
     check(steps >= 25 and min(eval_n, probe_n) > 0, 'invalid counts')
     base, extra = divmod(steps, 25)
     ends = [i*base + max(0, i-25+extra) for i in range(26)]
-    common = dict(n=n, arm=arm, seed=seed)
+    common = dict(n=n, arm=arm, seed=seed, loops=cfg['loops'])
     diagnostics = {}
     seen = {'stage': set(), 'probe': set()}
     for r in rows:
@@ -275,7 +276,7 @@ def report(out, cfg, F, D):
     def x3(values, signed=False):
         return ' / '.join(format(v, '+.1f' if signed else '.1f') for v in values)
     L = ['# Does broader training transfer to held-out symbol biases?',
-         'Matched left-removal runs on C3 and C5, length 25, one block used four times. Broader training keeps 80% of sequences uniform in expectation and samples 10% each from iid Binomial(n−1, .35) or Binomial(n−1, .65), with one component per sequence. None of the four fixed test probabilities is a training component.',
+         f'Matched left-removal runs on C3 and C5, length 25, one block used {cfg["loops"]} times. Broader training keeps 80% of sequences uniform in expectation and samples 10% each from iid Binomial(n−1, .35) or Binomial(n−1, .65), with one component per sequence. None of the four fixed test probabilities is a training component.',
          '## Final greedy accuracy',
          f'Each entry below is a percentage on {cfg["eval_examples"]:,} sequences per test law; each model received {cfg["steps"]:,} updates. Primary metric: **strict direct answer**, the first two generated tokens must be the correct q₂₅ and EOS. [final.csv](final.csv) also includes exact hit counts, the paper metric (correct state immediately before first EOS), first-token accuracy, EOS rate and mean emitted length. No seeds are filtered.']
     gaps = [100*(r['paper_acc']-r['strict_acc']) for r in F.values()]
