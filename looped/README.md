@@ -32,3 +32,16 @@ bash looped/run_wave.sh inductive ./runs/inductive
 ```
 
 [Inductive T=25 results: all six seeds vs matched left removal](results/inductive-t25/README.md).
+
+### Two-layer stack × four loops, left curriculum
+
+`--layers-per-loop 2 --arch tied --loops 4` creates two independent transformer blocks A and B and reuses the same ordered pair four times. Tokens are embedded once; the final norm and LM head run after the eighth block application. All eight applications participate in backpropagation on every update. The default `--layers-per-loop 1` retains the original model. Residual initialization is scaled by effective depth (eight for 2×4).
+
+```sh
+# GPU preflight: order/sharing and gradient tests plus short save/resume training
+bash looped/smoke_staged.sh /tmp/smoke-left2x4 left2x4
+# Six GPUs: C3 and C5, T=25, left removal, seeds 42, 43, 44
+bash looped/run_wave.sh left2x4 ./runs/left2x4
+```
+
+Compared with the archived 1×4 left runs, this matches the samples, seeds, stages and 50,000 optimizer updates but **not** parameter count or per-update compute.

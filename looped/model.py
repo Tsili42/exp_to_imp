@@ -53,18 +53,20 @@ class Block(nn.Module):
 
 class Decoder(nn.Module):
     def __init__(self, vocab, context, width=512, heads=128, mlp=2048,
-                 loops=4, tied=True, dropout=0.1):
+                 loops=4, tied=True, dropout=0.1, layers_per_loop=1):
         super().__init__()
-        if min(vocab, context, width, heads, mlp, loops) < 1 or width % heads:
+        if min(vocab, context, width, heads, mlp, loops, layers_per_loop) < 1 or width % heads:
             raise ValueError("dimensions must be positive and width divisible by heads")
         self.context = context
         self.loops = loops
+        self.layers_per_loop = layers_per_loop
+        self.unrolled_depth = layers_per_loop * loops
         self.tied = tied
         self.wte = nn.Embedding(vocab, width)
         self.wpe = nn.Embedding(context, width)
         self.emb_drop = nn.Dropout(dropout)
         self.blocks = nn.ModuleList(
-            Block(width, heads, mlp, dropout) for _ in range(1 if tied else loops)
+            Block(width, heads, mlp, dropout) for _ in range(layers_per_loop if tied else self.unrolled_depth)
         )
         self.ln_f = nn.LayerNorm(width)
         self.lm_head = nn.Linear(width, vocab, bias=False)
@@ -72,7 +74,7 @@ class Decoder(nn.Module):
         # GPT-2 residual-branch scaling uses effective (unrolled) depth.
         for block in self.blocks:
             for proj in (block.attn.out_proj, block.out_proj):
-                nn.init.normal_(proj.weight, std=0.02 / math.sqrt(2 * loops))
+                nn.init.normal_(proj.weight, std=0.02 / math.sqrt(2 * self.unrolled_depth))
         self.lm_head.weight = self.wte.weight
 
     @staticmethod
@@ -88,6 +90,7 @@ class Decoder(nn.Module):
             raise ValueError("ids must be [batch,time] with 0 < time <= context")
         pos = torch.arange(ids.size(1), device=ids.device)
         x = self.emb_drop(self.wte(ids) + self.wpe(pos))
-        for i in range(self.loops):
-            x = self.blocks[0 if self.tied else i](x)
+        # Two layers × four loops means A,B,A,B,A,B,A,B (A and B are distinct).
+        for i in range(self.unrolled_depth):
+            x = self.blocks[i % self.layers_per_loop if self.tied else i](x)
         return self.lm_head(self.ln_f(x))

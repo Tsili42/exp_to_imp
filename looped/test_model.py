@@ -63,6 +63,31 @@ class DecoderTests(unittest.TestCase):
                 expected = bp[name].grad
             torch.testing.assert_close(p.grad, expected, atol=1e-12, rtol=1e-10)
 
+    def test_two_layer_stack_four_loops(self):
+        tied = Decoder(**self.cfg, tied=True, layers_per_loop=2).double()
+        flat = Decoder(**dict(self.cfg, loops=8), tied=False).double()
+        self.assertEqual((len(tied.blocks), tied.unrolled_depth), (2, 8))
+        pa = set(map(id,tied.blocks[0].parameters()))
+        self.assertTrue(pa.isdisjoint(map(id,tied.blocks[1].parameters())))
+        for name in ('wte', 'wpe', 'ln_f'):
+            getattr(flat, name).load_state_dict(getattr(tied, name).state_dict())
+        for i, block in enumerate(flat.blocks):
+            block.load_state_dict(tied.blocks[i % 2].state_dict())
+        calls = []
+        handles = [b.register_forward_hook(lambda m, args, out: calls.append(m)) for b in tied.blocks]
+        try:
+            y = tied(self.ids)
+        finally:
+            for handle in handles: handle.remove()
+        self.assertEqual(calls, list(tied.blocks) * 4)
+        z = flat(self.ids)
+        torch.testing.assert_close(y, z)
+        grad = torch.randn_like(y); y.backward(grad); z.backward(grad)
+        for i, block in enumerate(tied.blocks):
+            for name, p in block.named_parameters():
+                expected = sum(dict(flat.blocks[j].named_parameters())[name].grad for j in range(i, 8, 2))
+                torch.testing.assert_close(p.grad, expected, rtol=1e-10, atol=1e-12)
+
     def test_future_tokens_do_not_change_prefix(self):
         net = Decoder(**self.cfg).eval()
         changed = self.ids.clone()

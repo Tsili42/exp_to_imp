@@ -56,14 +56,16 @@ def main(a):
         raise ValueError('Use a fresh --out or --resume')
     g = torch.Generator(device=device).manual_seed(10000 + a.seed)
     context = a.T+2 if a.curriculum == 'none' else 2*a.T+1
-    model = Decoder(2*a.n+1,context,a.width,a.heads,a.mlp,a.loops,a.arch == 'tied',a.dropout).to(device)
+    model = Decoder(2*a.n+1,context,a.width,a.heads,a.mlp,a.loops,a.arch == 'tied',a.dropout,
+                    layers_per_loop=a.layers_per_loop).to(device)
     def optimizer():
         return torch.optim.AdamW(model.parameters(), lr=a.lr, betas=(0.9,0.95), weight_decay=0.01, fused=device.type=='cuda')
     opt = optimizer()
     stage = None
     done = 0
     ends = stage_ends(a.steps, a.T if a.curriculum in ('left','right','inductive') else 1)
-    run = f'C{a.n}-T{a.T}-{a.arch}{a.loops}-{a.curriculum}-s{a.seed}'
+    arch_label = f'{a.arch}{a.loops}' if a.layers_per_loop == 1 else f'{a.arch}{a.layers_per_loop}x{a.loops}'
+    run = f'C{a.n}-T{a.T}-{arch_label}-{a.curriculum}-s{a.seed}'
     def emit(kind, **kw):
         row = {'event':kind,'run':run,**kw}
         line = json.dumps(row, allow_nan=False, separators=(',',':'))
@@ -78,6 +80,7 @@ def main(a):
         os.replace(tmp,ckpt)
     if a.resume:
         s = torch.load(ckpt, map_location='cpu', weights_only=True)
+        s['cfg'].setdefault('layers_per_loop', 1)  # pre-stack checkpoints
         if s['cfg'] != cfg:
             raise ValueError('Checkpoint configuration mismatch')
         model.load_state_dict(s['model']); opt.load_state_dict(s['opt'])
@@ -87,6 +90,7 @@ def main(a):
         stage, done = s['stage'], s['done']
         del s
     emit('setup',config=cfg,done=done,parameters=sum(p.numel() for p in model.parameters()),
+         unique_blocks=len(model.blocks), unrolled_depth=model.unrolled_depth,
          torch_version=str(torch.__version__),cuda=torch.version.cuda,
          hardware=torch.cuda.get_device_name(device) if device.type=='cuda' else 'cpu',
          commit=os.getenv('SOURCE_REVISION'))
@@ -132,7 +136,7 @@ def main(a):
 def parse():
     p=argparse.ArgumentParser(description=__doc__)
     for name,typ,default in [('n',int,5),('T',int,15),('seed',int,42),('steps',int,50000),('width',int,512),
-                             ('heads',int,128),('mlp',int,2048),('loops',int,4),('batch-size',int,128),('lr',float,3e-4),
+                             ('heads',int,128),('mlp',int,2048),('loops',int,4),('layers-per-loop',int,1),('batch-size',int,128),('lr',float,3e-4),
                              ('dropout',float,.1),('eval-examples',int,4096),('probe-examples',int,1024),
                              ('log-every',int,500),('checkpoint-every',int,5000),('stop-after',int,None)]:
         p.add_argument('--'+name,type=typ,default=default)
