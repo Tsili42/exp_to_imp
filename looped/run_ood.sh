@@ -27,6 +27,17 @@ if sys.argv[2]:
  print(f'WEIGHTS_READY {run} {f.stat().st_size} {checksum}',flush=True)
 PY
 }
+# Optional two-GPU layout: one counter, both training laws for each seed in parallel.
+# These runs are identical to the six-GPU layout; only placement/order changes.
+if [[ -n ${OOD_PAIR_COUNTER:-} ]]; then
+  case "$OOD_PAIR_COUNTER" in 3|5) ;; *) echo 'Expected counter 3 or 5' >&2; exit 2;; esac
+  for seed in 42 43 44; do
+    run_one "$OOD_PAIR_COUNTER" "$seed" uniform 0 & p0=$!
+    run_one "$OOD_PAIR_COUNTER" "$seed" broad 1 & p1=$!
+    status=0; wait "$p0" || status=1; wait "$p1" || status=1; [[ $status == 0 ]] || exit "$status"
+  done
+  echo "C${OOD_PAIR_COUNTER}_WAVE_COMPLETE"; exit 0
+fi
 for n in 3 5; do
   pids=(); gpu=0; status=0
   for seed in 42 43 44; do for law in uniform broad; do
