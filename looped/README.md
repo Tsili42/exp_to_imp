@@ -47,3 +47,5 @@ bash looped/run_wave.sh left2x4 ./runs/left2x4
 Compared with the archived 1×4 left runs, this matches the samples, seeds, stages and 50,000 optimizer updates but **not** parameter count or per-update compute.
 
 [Two-layer × four-pass results vs the matched one-layer runs](results/left-2x4-t25/README.md).
+
+[Training curves for all 18 looped T=25 runs (figures and printable PDF)](results/t25-curves/README.md).
