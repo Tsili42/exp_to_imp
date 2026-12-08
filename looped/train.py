@@ -10,7 +10,7 @@ import time
 import torch
 from torch.nn import functional as F
 
-from .data import batch, evaluate
+from .data import CURRICULA, batch, evaluate
 from .model import Decoder
 
 
@@ -23,8 +23,8 @@ def stage_ends(steps, stages):
 
 def first_state_probe(model, args, stage, p, device):
     """Accuracy of first predicted state vs exact raw sum of its input prefix."""
-    # At left stage k, the first predicted state is q_k, not necessarily q_T.
-    k = stage if args.curriculum == 'left' else (args.T if args.curriculum == 'none' or (args.curriculum == 'right' and stage == args.T) else 1)
+    # At left or inductive stage k, the first predicted state is q_k.
+    k = stage if args.curriculum in ('left', 'inductive') else (args.T if args.curriculum == 'none' or (args.curriculum == 'right' and stage == args.T) else 1)
     g = torch.Generator(device=device).manual_seed(500000 + stage + (0 if p is None else 1000))
     counts = torch.zeros((args.n-1)*k+1, dtype=torch.long, device=device)
     hits = torch.zeros_like(counts)
@@ -62,7 +62,7 @@ def main(a):
     opt = optimizer()
     stage = None
     done = 0
-    ends = stage_ends(a.steps, a.T if a.curriculum in ('left','right') else 1)
+    ends = stage_ends(a.steps, a.T if a.curriculum in ('left','right','inductive') else 1)
     run = f'C{a.n}-T{a.T}-{a.arch}{a.loops}-{a.curriculum}-s{a.seed}'
     def emit(kind, **kw):
         row = {'event':kind,'run':run,**kw}
@@ -137,7 +137,7 @@ def parse():
                              ('log-every',int,500),('checkpoint-every',int,5000),('stop-after',int,None)]:
         p.add_argument('--'+name,type=typ,default=default)
     p.add_argument('--arch', choices=['tied','untied'],default='tied')
-    p.add_argument('--curriculum', choices=['left','right','none','cot'],default='left')
+    p.add_argument('--curriculum', choices=CURRICULA,default='left')
     p.add_argument('--precision',choices=['bf16','fp32'],default='bf16'); p.add_argument('--device',default='cuda')
     p.add_argument('--out',type=Path,required=True); p.add_argument('--resume',action='store_true')
     return p.parse_args()

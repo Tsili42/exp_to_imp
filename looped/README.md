@@ -19,3 +19,14 @@ Final evaluation is greedy from **symbols + q0 only** on 4,096 held-out sequence
 `metrics.jsonl` and the latest atomic `last.pt` (model, optimizer and RNG states) are written to `--out`. Set `--stop-after` below `--steps` to interrupt without changing curriculum boundaries. Each `bash looped/run_wave.sh {a,b} OUTPUT_ROOT` uses five GPUs and launches only looped models. Wave A: C5 T15 left × seeds 42–44; C3 T15 left seed 42; C5 T15 direct seed 42. Wave B: the same C5 seeds at T25 with left removal and the remaining two C3 seeds. Use the published ordinary-transformer results as the baseline; the original submitted job grid is preserved in commit `de7af60`. Small-seed findings are exploratory; do not compare a three-seed percentage as though it were a precise estimate of the paper's 30-seed rate. This subset does not cover S3 or the full paper sweep.
 
 [Completed looped pilot: per-seed results and stage histories](results/pilot/README.md).
+
+### Inductive internalization (T=25)
+
+`--curriculum inductive` implements the paper's unpadded **linear composition** curriculum (Appendix E): at stride `k` the targets after the input and q0 are `q_k, q_2k, ..., q_(floor(T/k)*k), EOS`. Do not append q_T unless k divides T. Stage 1 supervises the full trace; stage 2 at T=25 ends at q24; stage 25 supervises only q25 then EOS. Four tied passes are active throughout. All other settings and evaluation seeds match the left-removal pilot.
+
+```sh
+# One H100 per seed; 2,000 updates per stride, 50,000 per run.
+python -m looped.train --n 3 --T 25 --arch tied --loops 4 --curriculum inductive --seed 42 --out ./runs/c3-t25-inductive-s42
+# Both C3 and C5, seeds 42–44, on six GPUs:
+bash looped/run_wave.sh inductive ./runs/inductive
+```

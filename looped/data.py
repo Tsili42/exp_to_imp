@@ -3,7 +3,7 @@
 import torch
 
 
-CURRICULA = ('left', 'right', 'none', 'cot')
+CURRICULA = ('left', 'right', 'inductive', 'none', 'cot')
 
 
 def _check(n, T, stage, curriculum):
@@ -29,6 +29,8 @@ def batch(n, T, B, stage, curriculum, device, generator, p=None):
 
     x starts with T symbols then q_0=n. Left exposes q_stage..q_T, right
     exposes q_1..q_(T-stage),q_T; cot always exposes all, none only q_T.
+    Inductive stage k retains only q_k, q_(2k), ..., q_(floor(T/k)*k).
+    final_token always represents q_T, independently of the retained trace.
     y is shifted one position, with symbol and q_0 targets masked to -1,
     and ends in EOS. p=None selects uniform ID, else Binomial(n-1,p).
     Pass a device-local torch.Generator to draw independent matched streams.
@@ -39,6 +41,8 @@ def batch(n, T, B, stage, curriculum, device, generator, p=None):
     final = states[:, -1]
     if curriculum == 'left':
         trace = states[:, stage - 1:]
+    elif curriculum == 'inductive':
+        trace = states[:, stage - 1::stage]  # upstream linear_composition, unpadded
     elif curriculum == 'right':
         trace = torch.cat((states[:, :T - stage], states[:, -1:]), dim=1)
     elif curriculum == 'none':

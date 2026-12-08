@@ -74,6 +74,20 @@ class TestData(unittest.TestCase):
                     self.assertTrue((y[:, -1] == 2*n).all())
                     self.assertTrue(torch.equal(expected[:, -1], final))
 
+    def test_inductive_targets_every_stride_without_forcing_qT(self):
+        T = 25
+        for n in (3, 5):
+            for k in range(1, T+1):
+                x, y, final = batch(n, T, 16, k, 'inductive', 'cpu', torch.Generator().manual_seed(42))
+                prefix = x[:, :T].cumsum(1).remainder(n) + n
+                expected = torch.stack([prefix[:, t-1] for t in range(1, T+1) if t % k == 0], dim=1)
+                self.assertEqual(x.shape[1], T+1+T//k)
+                self.assertTrue(torch.equal(x[:, T+1:], expected))
+                self.assertTrue(torch.equal(y[:, T:-1], expected))
+                self.assertTrue((x[:, T] == n).all() and (y[:, :T] == -1).all())
+                self.assertTrue((y[:, -1] == 2*n).all())
+                self.assertTrue(torch.equal(final, prefix[:, -1]))
+
     def test_fresh_and_binomial(self):
         g = torch.Generator().manual_seed(31)
         n, T = 4, 6
