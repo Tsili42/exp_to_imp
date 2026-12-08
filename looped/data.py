@@ -24,7 +24,7 @@ def _symbols(n, T, B, device, generator, p):
     return (torch.rand((B, T, n - 1), device=device, generator=generator) < p).sum(-1)
 
 
-def batch(n, T, B, stage, curriculum, device, generator, p=None):
+def batch(n, T, B, stage, curriculum, device, generator, p=None, *, mixture_generator=None):
     """Return (x, y, final_token), all long tensors, shapes [B,L], [B,L], [B].
 
     x starts with T symbols then q_0=n. Left exposes q_stage..q_T, right
@@ -33,10 +33,24 @@ def batch(n, T, B, stage, curriculum, device, generator, p=None):
     final_token always represents q_T, independently of the retained trace.
     y is shifted one position, with symbol and q_0 targets masked to -1,
     and ends in EOS. p=None selects uniform ID, else Binomial(n-1,p).
-    Pass a device-local torch.Generator to draw independent matched streams.
+    With a dedicated device-local mixture_generator (and p=None), always
+    draw the same uniform base, then independently keep 80% of sequences
+    in expectation. Replace the other 10% + 10% with iid Binomial(n-1,p)
+    symbols, choosing p=.35 or p=.65 once for the entire sequence.
     """
     _check(n, T, stage, curriculum)
+    if mixture_generator is not None:
+        if p is not None:
+            raise ValueError('p and mixture_generator are mutually exclusive')
+        if mixture_generator is generator:
+            raise ValueError('mixture_generator must be distinct from generator')
     symbols = _symbols(n, T, B, device, generator, p)
+    if mixture_generator is not None:
+        component = torch.rand((B, 1), device=device, generator=mixture_generator)
+        probability = torch.where(component < .9, .35, .65)
+        draws = torch.rand((B, T, n - 1), device=device, generator=mixture_generator)
+        candidate = (draws < probability.unsqueeze(-1)).sum(-1)
+        symbols = torch.where(component < .8, symbols, candidate)
     states = symbols.cumsum(1).remainder_(n).add_(n)
     final = states[:, -1]
     if curriculum == 'left':

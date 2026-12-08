@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import time
+import sys
 
 import torch
 from torch.nn import functional as F
@@ -38,6 +39,8 @@ def first_state_probe(model, args, stage, p, device):
 
 
 def main(a):
+    if a.ood_diagnostics and a.curriculum != "left":
+        raise ValueError("--ood-diagnostics probes q_k and requires left removal")
     device = torch.device(a.device)
     torch.manual_seed(a.seed)
     if device.type == 'cuda':
@@ -55,6 +58,8 @@ def main(a):
     if not a.resume and (ckpt.exists() or (a.out/'metrics.jsonl').exists()):
         raise ValueError('Use a fresh --out or --resume')
     g = torch.Generator(device=device).manual_seed(10000 + a.seed)
+    mixture_g = (torch.Generator(device=device).manual_seed(300000 + a.seed)
+                 if a.train_distribution == 'broad' else None)
     context = a.T+2 if a.curriculum == 'none' else 2*a.T+1
     model = Decoder(2*a.n+1,context,a.width,a.heads,a.mlp,a.loops,a.arch == 'tied',a.dropout,
                     layers_per_loop=a.layers_per_loop).to(device)
@@ -66,24 +71,30 @@ def main(a):
     ends = stage_ends(a.steps, a.T if a.curriculum in ('left','right','inductive') else 1)
     arch_label = f'{a.arch}{a.loops}' if a.layers_per_loop == 1 else f'{a.arch}{a.layers_per_loop}x{a.loops}'
     run = f'C{a.n}-T{a.T}-{arch_label}-{a.curriculum}-s{a.seed}'
+    if a.ood_diagnostics or mixture_g is not None:
+        run += f'-{a.train_distribution}'
     def emit(kind, **kw):
         row = {'event':kind,'run':run,**kw}
         line = json.dumps(row, allow_nan=False, separators=(',',':'))
-        print(line, flush=True)
+        sys.stdout.write(line + "\n"); sys.stdout.flush()
         with (a.out/'metrics.jsonl').open('a') as f:
             print(line,file=f)
     def save():
         tmp = ckpt.with_suffix('.tmp')
         torch.save(dict(cfg=cfg, model=model.state_dict(), opt=opt.state_dict(), done=done, stage=stage,
-                        data_rng=g.get_state(), cpu_rng=torch.get_rng_state(),
+                        data_rng=g.get_state(), mixture_rng=mixture_g.get_state() if mixture_g is not None else None,
+                        cpu_rng=torch.get_rng_state(),
                         cuda_rng=torch.cuda.get_rng_state(device) if device.type=='cuda' else None), tmp)
         os.replace(tmp,ckpt)
     if a.resume:
         s = torch.load(ckpt, map_location='cpu', weights_only=True)
         s['cfg'].setdefault('layers_per_loop', 1)  # pre-stack checkpoints
+        s['cfg'].setdefault('ood_diagnostics',False)
+        s['cfg'].setdefault('train_distribution','uniform')
         if s['cfg'] != cfg:
             raise ValueError('Checkpoint configuration mismatch')
         model.load_state_dict(s['model']); opt.load_state_dict(s['opt'])
+        if mixture_g is not None: mixture_g.set_state(s['mixture_rng'])
         g.set_state(s['data_rng']); torch.set_rng_state(s['cpu_rng'])
         if device.type=='cuda':
             torch.cuda.set_rng_state(s['cuda_rng'], device)
@@ -101,7 +112,7 @@ def main(a):
             if stage is not None: opt = optimizer()
             stage = new_stage
             emit('stage',step=done,stage=stage)
-        x,y,_ = batch(a.n,a.T,a.batch_size,stage,a.curriculum,device,g)
+        x,y,_ = batch(a.n,a.T,a.batch_size,stage,a.curriculum,device,g,mixture_generator=mixture_g)
         opt.zero_grad(set_to_none=True)
         with precision():
             logits = model(x)
@@ -121,6 +132,16 @@ def main(a):
             with torch.no_grad(),precision():
                 probes = {name:first_state_probe(model,a,stage,p,device) for name,p in [('id',None),('ood',0.8)]}
             emit('probe',step=done,stage=stage,**probes)
+            if a.ood_diagnostics:
+                from .fixed_distance import fixed_distance_probe
+                from .region_probe import region_probe, drift_probe
+                with torch.no_grad(), precision():
+                    for family, probe, base in [('region',region_probe,1200000),
+                                                ('fixed_sum',fixed_distance_probe,1300000),
+                                                ('fixed_drift',drift_probe,1400000)]:
+                        for result in probe(model, a.n, a.T, stage, device, a.probe_examples,
+                                            a.batch_size, base + 100*stage):
+                            emit('ood_diagnostic',step=done,stage=stage,family=family,measurement=result)
             model.train()
         if done % a.checkpoint_every == 0 or done in ends or done == a.stop_after: save()
     if done < a.steps:
@@ -130,6 +151,14 @@ def main(a):
         scores = {name:evaluate(model,a.n,a.T,stage,a.curriculum,device,seed=900000+i,
                                 examples=a.eval_examples,batch_size=a.batch_size,p=p)
                   for i,(name,p) in enumerate([('id',None),('ood',0.8)])}
+        if a.ood_diagnostics:
+            # Retain the original uniform and p=.8 test inputs; new p cells have their own
+            # fixed seeds shared across training arms, independent of all training/probe RNGs.
+            sweep = {'uniform':scores['id'], '0.8':scores['ood']}
+            for j,p in enumerate((0.2,0.4,0.6)):
+                sweep[str(p)] = evaluate(model,a.n,a.T,stage,a.curriculum,device,seed=910000+j,
+                                         examples=a.eval_examples,batch_size=a.batch_size,p=p)
+            emit('bias_sweep',step=done,stage=stage,examples_per_distribution=a.eval_examples,scores=sweep)
     emit('final',step=done,stage=stage,examples_per_distribution=a.eval_examples,**scores)
 
 
@@ -140,6 +169,8 @@ def parse():
                              ('dropout',float,.1),('eval-examples',int,4096),('probe-examples',int,1024),
                              ('log-every',int,500),('checkpoint-every',int,5000),('stop-after',int,None)]:
         p.add_argument('--'+name,type=typ,default=default)
+    p.add_argument('--train-distribution', choices=['uniform','broad'],default='uniform')
+    p.add_argument('--ood-diagnostics',action='store_true',help='Measure fixed-distance, regional shifts and final bias sweep for left removal.')
     p.add_argument('--arch', choices=['tied','untied'],default='tied')
     p.add_argument('--curriculum', choices=CURRICULA,default='left')
     p.add_argument('--precision',choices=['bf16','fp32'],default='bf16'); p.add_argument('--device',default='cuda')
