@@ -1,0 +1,88 @@
+"""Run a grid of uniform-trained looped runs as a GPU work queue.
+
+Usage: python -m looped.run_queue ROOT --counters 3 --lengths 15 25 --loops 4 10 25 --seeds 42-51 \
+           [--skip T:loops:seeds ...] [--per-gpu 2]
+
+Each run is identical to the uniform arm of looped/run_ood.sh except for T and the seed:
+one tied block, left removal, uniform training, OOD diagnostics and final p-sweep.
+Longest runs start first. Completed runs (final event present) are skipped; partial ones resume.
+"""
+import argparse, json, os, subprocess, sys, time
+from pathlib import Path
+
+COST = {4: 1, 10: 3, 25: 7}  # rough relative wall time, for longest-first ordering
+
+
+def seeds(spec):
+    out = []
+    for part in spec.split(','):
+        a, _, b = part.partition('-')
+        out += list(range(int(a), int(b or a) + 1))
+    return out
+
+
+def done(d):
+    m = d / 'metrics.jsonl'
+    if not m.exists():
+        return False
+    lines = m.read_text().splitlines()
+    return bool(lines) and json.loads(lines[-1]).get('event') == 'final'
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('root', type=Path)
+    p.add_argument('--counters', type=int, nargs='+', required=True)
+    p.add_argument('--lengths', type=int, nargs='+', required=True)
+    p.add_argument('--loops', type=int, nargs='+', required=True)
+    p.add_argument('--seeds', required=True)
+    p.add_argument('--skip', nargs='*', default=[], help='T:loops:seedspec runs that already exist elsewhere')
+    p.add_argument('--gpus', type=int, default=None)
+    p.add_argument('--per-gpu', type=int, default=2)
+    p.add_argument('--extra', nargs=argparse.REMAINDER, default=[], help='extra train.py args (smoke only)')
+    a = p.parse_args()
+    skip = set()
+    for s in a.skip:
+        T, L, ss = s.split(':')
+        skip |= {(int(T), int(L), x) for x in seeds(ss)}
+    jobs = [(n, T, L, s) for n in a.counters for T in a.lengths for L in a.loops for s in seeds(a.seeds)
+            if (T, L, s) not in skip]
+    jobs.sort(key=lambda j: -COST[j[2]] * j[1])
+    gpus = a.gpus or int(subprocess.check_output(['nvidia-smi', '-L']).decode().count('GPU '))
+    slots = [g for g in range(gpus) for _ in range(a.per_gpu)]
+    a.root.mkdir(parents=True, exist_ok=True)
+    print(json.dumps(dict(event='queue', jobs=len(jobs), slots=len(slots))), flush=True)
+    running, failed = {}, []
+    env = dict(os.environ, OMP_NUM_THREADS='1')
+    while jobs or running:
+        for slot in range(len(slots)):
+            if slot in running or not jobs:
+                continue
+            n, T, L, s = jobs.pop(0)
+            d = a.root / f'C{n}-T{T}-L{L}-s{s}'
+            if done(d):
+                continue
+            d.mkdir(parents=True, exist_ok=True)
+            cmd = [sys.executable, '-u', '-m', 'looped.train', '--n', str(n), '--T', str(T), '--arch', 'tied',
+                   '--layers-per-loop', '1', '--loops', str(L), '--curriculum', 'left',
+                   '--train-distribution', 'uniform', '--ood-diagnostics', '--seed', str(s), '--out', str(d)]
+            cmd += (['--resume'] if (d / 'last.pt').exists() else []) + a.extra
+            log = open(d / 'stdout.log', 'a')
+            running[slot] = (subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
+                                              env=dict(env, CUDA_VISIBLE_DEVICES=str(slots[slot]))), d, time.time())
+            print(json.dumps(dict(event='start', run=d.name, gpu=slots[slot])), flush=True)
+        time.sleep(5)
+        for slot, (proc, d, t0) in list(running.items()):
+            if proc.poll() is None:
+                continue
+            del running[slot]
+            ok = proc.returncode == 0 and done(d)
+            print(json.dumps(dict(event='end', run=d.name, ok=ok, minutes=round((time.time() - t0) / 60, 1))), flush=True)
+            if not ok:
+                failed.append(d.name)
+    print(json.dumps(dict(event='queue_done', failed=failed)), flush=True)
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == '__main__':
+    main()
