@@ -69,7 +69,11 @@ def main():
     print(json.dumps(dict(event='queue', jobs=len(jobs), slots=len(slots))), flush=True)
     running, failed = {}, []
     env = dict(os.environ, OMP_NUM_THREADS='1')
+    last_beat = 0.0
     while jobs or running:
+        if time.time() - last_beat > 60:  # keep the log stream active during long silent stretches
+            print(f'HEARTBEAT {time.strftime("%H:%M:%S")} running={len(running)} queued={len(jobs)} failed={len(failed)}', flush=True)
+            last_beat = time.time()
         for slot in range(len(slots)):
             if slot in running or not jobs:
                 continue
