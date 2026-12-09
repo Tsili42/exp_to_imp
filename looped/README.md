@@ -69,3 +69,5 @@ Run `bash looped/smoke_ood.sh FRESH_DIR PASSES` and then `bash looped/run_ood.sh
 [10-pass paired OOD study: final p sweep, fixed-distance probes and prefix/suffix perturbations](results/ood-breadth-t25-10/README.md).
 
 [Four-pass paired OOD study: treatment/control, counterfactual prefix and suffix shifts, and fixed-distance probes](results/ood-breadth-t25/README.md).
+
+[25-pass paired OOD study](results/ood-breadth-t25-25/README.md) · [Cross-depth comparison (4 vs 10 vs 25 passes, 36 runs)](results/ood-depth-comparison/README.md).
