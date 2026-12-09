@@ -7,7 +7,7 @@ Each run is identical to the uniform arm of looped/run_ood.sh except for T and t
 one tied block, left removal, uniform training, OOD diagnostics and final p-sweep.
 Longest runs start first. Completed runs (final event present) are skipped; partial ones resume.
 """
-import argparse, json, os, subprocess, sys, time
+import argparse, base64, gzip, hashlib, json, os, subprocess, sys, time
 from pathlib import Path
 
 COST = {4: 1, 10: 3, 25: 7}  # rough relative wall time, for longest-first ordering
@@ -27,6 +27,21 @@ def done(d):
         return False
     lines = m.read_text().splitlines()
     return bool(lines) and json.loads(lines[-1]).get('event') == 'final'
+
+
+def archive(d):
+    """Put results in stdout so the cluster log holds them even if the node's disk is lost:
+    one compact RESULT line, then the full metrics.jsonl gzipped in base64 chunks."""
+    raw = (d / 'metrics.jsonl').read_bytes()
+    ev = [json.loads(l) for l in raw.splitlines()]
+    cfg = ev[0]['config']; sweep = [e for e in ev if e['event'] == 'bias_sweep']
+    scores = {k: v['strict_acc'] for k, v in sweep[-1]['scores'].items()} if sweep else {}
+    print('RESULT ' + json.dumps(dict(run=d.name, n=cfg['n'], T=cfg['T'], loops=cfg['loops'], seed=cfg['seed'],
+                                      commit=ev[0].get('commit'), step=ev[-1]['step'], strict=scores)), flush=True)
+    enc = base64.b64encode(gzip.compress(raw, mtime=0)).decode(); sha = hashlib.sha256(raw).hexdigest()
+    parts = [enc[i:i + 4000] for i in range(0, len(enc), 4000)]
+    for i, p in enumerate(parts):
+        print(f'RUN_ARCHIVE {d.name} {sha} {i} {len(parts)} {p}', flush=True)
 
 
 def main():
@@ -80,6 +95,8 @@ def main():
             print(json.dumps(dict(event='end', run=d.name, ok=ok, minutes=round((time.time() - t0) / 60, 1))), flush=True)
             if not ok:
                 failed.append(d.name)
+            else:
+                archive(d)
     print(json.dumps(dict(event='queue_done', failed=failed)), flush=True)
     sys.exit(1 if failed else 0)
 
