@@ -137,6 +137,34 @@ class DecoderTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Decoder(**self.cfg, input_injection='vector')
 
+    def test_loop_norm(self):
+        torch.manual_seed(9); plain = Decoder(**self.cfg).double().eval()
+        torch.manual_seed(9); net = Decoder(**self.cfg, loop_norm='rms').double().eval()
+        w = self.cfg['width']
+        self.assertEqual(sum(p.numel() for p in net.parameters()), sum(p.numel() for p in plain.parameters()) + w)
+        with torch.no_grad():
+            net.loop_norm.weight.copy_(torch.linspace(0.5, 1.5, w, dtype=torch.double))
+            # Reference: shared RMSNorm after passes 1..L-1, none after the last; ln_f/readout unchanged.
+            pos = torch.arange(self.ids.size(1))
+            x = net.wte(self.ids) + net.wpe(pos)
+            for i in range(net.unrolled_depth):
+                x = net.blocks[0](x)
+                if i < net.unrolled_depth - 1:
+                    x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6) * net.loop_norm.weight
+            torch.testing.assert_close(net(self.ids), net.lm_head(net.ln_f(x)))
+            self.assertFalse(torch.allclose(net(self.ids), plain(self.ids)))
+            changed = self.ids.clone(); changed[:, 3:] = (changed[:, 3:] + 1) % self.cfg['vocab']
+            torch.testing.assert_close(net(self.ids)[:, :3], net(changed)[:, :3], rtol=0, atol=0)
+        # Two layers per loop: norm only between loop groups (after B, never between A and B).
+        torch.manual_seed(9); two = Decoder(**self.cfg, layers_per_loop=2, loop_norm='rms').double().eval()
+        calls = []
+        two.loop_norm.register_forward_hook(lambda m, i, o: calls.append(1))
+        with torch.no_grad():
+            two(self.ids)
+        self.assertEqual(len(calls), self.cfg['loops'] - 1)
+        with self.assertRaises(ValueError):
+            Decoder(**self.cfg, loop_norm='layer')
+
     def test_mixture_of_experts(self):
         c = self.cfg; w, m = c['width'], c['mlp']
         dense_mlp = w*m + m + m*w + w

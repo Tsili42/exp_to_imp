@@ -62,7 +62,8 @@ def main(a):
                  if a.train_distribution == 'broad' else None)
     context = a.T+2 if a.curriculum == 'none' else 2*a.T+1
     model = Decoder(2*a.n+1,context,a.width,a.heads,a.mlp,a.loops,a.arch == 'tied',a.dropout,
-                    layers_per_loop=a.layers_per_loop,input_injection=a.input_injection,experts=a.experts).to(device)
+                    layers_per_loop=a.layers_per_loop,input_injection=a.input_injection,experts=a.experts,
+                    loop_norm=a.loop_norm).to(device)
     def optimizer():
         # Same AdamW for every parameter; only the input-injection scalar may get its own weight decay.
         alpha = [model.inject_alpha] if model.inject_alpha is not None else []
@@ -78,6 +79,8 @@ def main(a):
         arch_label += '-inj'
     if a.experts:
         arch_label += f'-moe{a.experts}'
+    if a.loop_norm != 'none':
+        arch_label += f'-{a.loop_norm}loopnorm'
     run = f'C{a.n}-T{a.T}-{arch_label}-{a.curriculum}-s{a.seed}'
     if a.ood_diagnostics or mixture_g is not None:
         run += f'-{a.train_distribution}'
@@ -192,6 +195,8 @@ def parse():
     p.add_argument('--arch', choices=['tied','untied'],default='tied')
     p.add_argument('--input-injection', choices=['none','scalar'],default='none',
                    help="scalar: each loop pass after the first reads h + alpha*x0 (one learned alpha, init 0).")
+    p.add_argument('--loop-norm', choices=['none','rms'], default='none',
+                   help='rms: one shared per-token RMSNorm on the block output only when another pass follows.')
     p.add_argument('--experts', type=int, default=0,
                    help='0: dense MLP. E>=2: top-1 mixture of E experts, each the dense MLP size (same activated parameters).')
     p.add_argument('--moe-aux-coef', type=float, default=0.01, help='Switch load-balancing loss coefficient.')

@@ -34,6 +34,19 @@ class CausalSelfAttention(nn.Module):
         return self.resid_drop(self.out_proj(y))
 
 
+class RMSNorm(nn.Module):
+    """Per-token RMS normalisation over features with a learned per-channel gain (init 1)."""
+
+    def __init__(self, width, eps=1e-6):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(width))
+
+    def forward(self, x):
+        xf = x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
+        return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)).to(x.dtype) * self.weight
+
+
 class MoE(nn.Module):
     """Switch-style top-1 mixture of experts replacing the dense MLP.
 
@@ -98,7 +111,8 @@ class Block(nn.Module):
 
 class Decoder(nn.Module):
     def __init__(self, vocab, context, width=512, heads=128, mlp=2048,
-                 loops=4, tied=True, dropout=0.1, layers_per_loop=1, input_injection='none', experts=0):
+                 loops=4, tied=True, dropout=0.1, layers_per_loop=1, input_injection='none', experts=0,
+                 loop_norm='none'):
         super().__init__()
         if experts < 0 or experts == 1:
             raise ValueError("experts must be 0 (dense MLP) or >= 2")
@@ -117,6 +131,11 @@ class Decoder(nn.Module):
         # (post-dropout) token+position embedding. One scalar shared by all passes, initialised to
         # zero, so at initialisation the model is exactly the plain looped model.
         self.inject_alpha = nn.Parameter(torch.zeros(())) if input_injection == 'scalar' else None
+        # Loop norm: one RMSNorm, shared by all passes, applied per token to the output of a loop pass
+        # only when another pass follows. Pre-norms inside the block and the final ln_f are unchanged.
+        if loop_norm not in ('none', 'rms'):
+            raise ValueError("loop_norm must be 'none' or 'rms'")
+        self.loop_norm = RMSNorm(width) if loop_norm == 'rms' else None
         self.wte = nn.Embedding(vocab, width)
         self.wpe = nn.Embedding(context, width)
         self.emb_drop = nn.Dropout(dropout)
@@ -154,6 +173,9 @@ class Decoder(nn.Module):
                 x = x + self.inject_alpha * x0
             block = self.blocks[i % self.layers_per_loop if self.tied else i]
             x = block(x)
+            if self.loop_norm is not None and i % self.layers_per_loop == self.layers_per_loop - 1 \
+                    and i < self.unrolled_depth - 1:
+                x = self.loop_norm(x)
             if block.moe is not None:
                 aux = block.moe.last_aux if i == 0 else aux + block.moe.last_aux
                 load = block.moe.last_load if i == 0 else load + block.moe.last_load
