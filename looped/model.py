@@ -53,7 +53,7 @@ class Block(nn.Module):
 
 class Decoder(nn.Module):
     def __init__(self, vocab, context, width=512, heads=128, mlp=2048,
-                 loops=4, tied=True, dropout=0.1, layers_per_loop=1):
+                 loops=4, tied=True, dropout=0.1, layers_per_loop=1, input_injection='none'):
         super().__init__()
         if min(vocab, context, width, heads, mlp, loops, layers_per_loop) < 1 or width % heads:
             raise ValueError("dimensions must be positive and width divisible by heads")
@@ -62,6 +62,13 @@ class Decoder(nn.Module):
         self.layers_per_loop = layers_per_loop
         self.unrolled_depth = layers_per_loop * loops
         self.tied = tied
+        if input_injection not in ('none', 'scalar'):
+            raise ValueError("input_injection must be 'none' or 'scalar'")
+        self.input_injection = input_injection
+        # Input injection: every loop pass after the first reads h + alpha * x0, where x0 is the
+        # (post-dropout) token+position embedding. One scalar shared by all passes, initialised to
+        # zero, so at initialisation the model is exactly the plain looped model.
+        self.inject_alpha = nn.Parameter(torch.zeros(())) if input_injection == 'scalar' else None
         self.wte = nn.Embedding(vocab, width)
         self.wpe = nn.Embedding(context, width)
         self.emb_drop = nn.Dropout(dropout)
@@ -89,8 +96,10 @@ class Decoder(nn.Module):
         if ids.ndim != 2 or not 0 < ids.size(1) <= self.context:
             raise ValueError("ids must be [batch,time] with 0 < time <= context")
         pos = torch.arange(ids.size(1), device=ids.device)
-        x = self.emb_drop(self.wte(ids) + self.wpe(pos))
+        x0 = x = self.emb_drop(self.wte(ids) + self.wpe(pos))
         # Two layers × four loops means A,B,A,B,A,B,A,B (A and B are distinct).
         for i in range(self.unrolled_depth):
+            if self.inject_alpha is not None and i > 0 and i % self.layers_per_loop == 0:
+                x = x + self.inject_alpha * x0
             x = self.blocks[i % self.layers_per_loop if self.tied else i](x)
         return self.lm_head(self.ln_f(x))

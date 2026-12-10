@@ -114,6 +114,29 @@ class DecoderTests(unittest.TestCase):
         torch.testing.assert_close(y0[:, :3], y1[:, :3], rtol=0, atol=0)
         self.assertFalse(torch.equal(y0[:, 3:], y1[:, 3:]))
 
+    def test_input_injection(self):
+        torch.manual_seed(5); plain = Decoder(**self.cfg).double().eval()
+        torch.manual_seed(5); inj = Decoder(**self.cfg, input_injection='scalar').double().eval()
+        # Same seed gives the same weights; alpha is the single extra parameter and starts at zero.
+        self.assertEqual(sum(p.numel() for p in inj.parameters()), sum(p.numel() for p in plain.parameters()) + 1)
+        self.assertEqual(inj.inject_alpha.item(), 0.0)
+        with torch.no_grad():
+            torch.testing.assert_close(inj(self.ids), plain(self.ids), rtol=0, atol=0)
+        # alpha receives gradient at zero, so it can learn to turn injection on.
+        inj.train(); inj(self.ids).logsumexp(-1).sum().backward()
+        self.assertNotEqual(inj.inject_alpha.grad.item(), 0.0)
+        # Nonzero alpha adds alpha*x0 before passes 2..L (not before pass 1), still causally.
+        with torch.no_grad():
+            inj.inject_alpha.fill_(0.7); inj.eval()
+            pos = torch.arange(self.ids.size(1))
+            x0 = inj.wte(self.ids) + inj.wpe(pos); x = x0
+            for i in range(inj.unrolled_depth):
+                x = inj.blocks[0](x if i == 0 else x + 0.7 * x0)
+            torch.testing.assert_close(inj(self.ids), inj.lm_head(inj.ln_f(x)))
+            self.assertFalse(torch.equal(inj(self.ids), plain(self.ids)))
+        with self.assertRaises(ValueError):
+            Decoder(**self.cfg, input_injection='vector')
+
     @unittest.skipUnless(torch.cuda.is_available(), 'CUDA not available')
     def test_cuda_padded_heads_match_cpu(self):
         cpu = Decoder(**self.cfg).eval()

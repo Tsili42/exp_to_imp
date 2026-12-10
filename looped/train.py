@@ -62,7 +62,7 @@ def main(a):
                  if a.train_distribution == 'broad' else None)
     context = a.T+2 if a.curriculum == 'none' else 2*a.T+1
     model = Decoder(2*a.n+1,context,a.width,a.heads,a.mlp,a.loops,a.arch == 'tied',a.dropout,
-                    layers_per_loop=a.layers_per_loop).to(device)
+                    layers_per_loop=a.layers_per_loop,input_injection=a.input_injection).to(device)
     def optimizer():
         return torch.optim.AdamW(model.parameters(), lr=a.lr, betas=(0.9,0.95), weight_decay=0.01, fused=device.type=='cuda')
     opt = optimizer()
@@ -70,6 +70,8 @@ def main(a):
     done = 0
     ends = stage_ends(a.steps, a.T if a.curriculum in ('left','right','inductive') else 1)
     arch_label = f'{a.arch}{a.loops}' if a.layers_per_loop == 1 else f'{a.arch}{a.layers_per_loop}x{a.loops}'
+    if a.input_injection != 'none':
+        arch_label += '-inj'
     run = f'C{a.n}-T{a.T}-{arch_label}-{a.curriculum}-s{a.seed}'
     if a.ood_diagnostics or mixture_g is not None:
         run += f'-{a.train_distribution}'
@@ -123,7 +125,8 @@ def main(a):
         if done % a.log_every == 0 or done == 1 or done in ends or done == a.stop_after:
             mean = bucket.item()/batches
             elapsed = time.monotonic()-start_time
-            emit('train',step=done,stage=stage,mean_ce=mean,lr=opt.param_groups[0]['lr'],
+            extra = {} if model.inject_alpha is None else {'inject_alpha': model.inject_alpha.item()}
+            emit('train',step=done,stage=stage,mean_ce=mean,lr=opt.param_groups[0]['lr'],**extra,
                  steps_per_second=batches/elapsed,
                  peak_gib=torch.cuda.max_memory_allocated(device)/2**30 if device.type=='cuda' else None)
             bucket.zero_(); batches=0; start_time=time.monotonic()
@@ -172,6 +175,8 @@ def parse():
     p.add_argument('--train-distribution', choices=['uniform','broad'],default='uniform')
     p.add_argument('--ood-diagnostics',action='store_true',help='Measure fixed-distance, regional shifts and final bias sweep for left removal.')
     p.add_argument('--arch', choices=['tied','untied'],default='tied')
+    p.add_argument('--input-injection', choices=['none','scalar'],default='none',
+                   help="scalar: each loop pass after the first reads h + alpha*x0 (one learned alpha, init 0).")
     p.add_argument('--curriculum', choices=CURRICULA,default='left')
     p.add_argument('--precision',choices=['bf16','fp32'],default='bf16'); p.add_argument('--device',default='cuda')
     p.add_argument('--out',type=Path,required=True); p.add_argument('--resume',action='store_true')
