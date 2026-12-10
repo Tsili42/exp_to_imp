@@ -64,7 +64,11 @@ def main(a):
     model = Decoder(2*a.n+1,context,a.width,a.heads,a.mlp,a.loops,a.arch == 'tied',a.dropout,
                     layers_per_loop=a.layers_per_loop,input_injection=a.input_injection).to(device)
     def optimizer():
-        return torch.optim.AdamW(model.parameters(), lr=a.lr, betas=(0.9,0.95), weight_decay=0.01, fused=device.type=='cuda')
+        # Same AdamW for every parameter; only the input-injection scalar may get its own weight decay.
+        alpha = [model.inject_alpha] if model.inject_alpha is not None else []
+        rest = [q for q in model.parameters() if all(q is not x for x in alpha)]
+        groups = [dict(params=rest, weight_decay=0.01)] + ([dict(params=alpha, weight_decay=a.inject_alpha_decay)] if alpha else [])
+        return torch.optim.AdamW(groups, lr=a.lr, betas=(0.9,0.95), fused=device.type=='cuda')
     opt = optimizer()
     stage = None
     done = 0
@@ -104,6 +108,7 @@ def main(a):
         del s
     emit('setup',config=cfg,done=done,parameters=sum(p.numel() for p in model.parameters()),
          unique_blocks=len(model.blocks), unrolled_depth=model.unrolled_depth,
+         weight_decay_by_group=[(sum(q.numel() for q in g['params']), g['weight_decay']) for g in opt.param_groups],
          torch_version=str(torch.__version__),cuda=torch.version.cuda,
          hardware=torch.cuda.get_device_name(device) if device.type=='cuda' else 'cpu',
          commit=os.getenv('SOURCE_REVISION'))
@@ -177,6 +182,8 @@ def parse():
     p.add_argument('--arch', choices=['tied','untied'],default='tied')
     p.add_argument('--input-injection', choices=['none','scalar'],default='none',
                    help="scalar: each loop pass after the first reads h + alpha*x0 (one learned alpha, init 0).")
+    p.add_argument('--inject-alpha-decay', type=float, default=0.01,
+                   help='AdamW weight decay on alpha only (all other parameters keep 0.01).')
     p.add_argument('--curriculum', choices=CURRICULA,default='left')
     p.add_argument('--precision',choices=['bf16','fp32'],default='bf16'); p.add_argument('--device',default='cuda')
     p.add_argument('--out',type=Path,required=True); p.add_argument('--resume',action='store_true')
