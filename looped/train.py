@@ -62,7 +62,7 @@ def main(a):
                  if a.train_distribution == 'broad' else None)
     context = a.T+2 if a.curriculum == 'none' else 2*a.T+1
     model = Decoder(2*a.n+1,context,a.width,a.heads,a.mlp,a.loops,a.arch == 'tied',a.dropout,
-                    layers_per_loop=a.layers_per_loop,input_injection=a.input_injection).to(device)
+                    layers_per_loop=a.layers_per_loop,input_injection=a.input_injection,experts=a.experts).to(device)
     def optimizer():
         # Same AdamW for every parameter; only the input-injection scalar may get its own weight decay.
         alpha = [model.inject_alpha] if model.inject_alpha is not None else []
@@ -76,6 +76,8 @@ def main(a):
     arch_label = f'{a.arch}{a.loops}' if a.layers_per_loop == 1 else f'{a.arch}{a.layers_per_loop}x{a.loops}'
     if a.input_injection != 'none':
         arch_label += '-inj'
+    if a.experts:
+        arch_label += f'-moe{a.experts}'
     run = f'C{a.n}-T{a.T}-{arch_label}-{a.curriculum}-s{a.seed}'
     if a.ood_diagnostics or mixture_g is not None:
         run += f'-{a.train_distribution}'
@@ -113,6 +115,7 @@ def main(a):
          hardware=torch.cuda.get_device_name(device) if device.type=='cuda' else 'cpu',
          commit=os.getenv('SOURCE_REVISION'))
     bucket = torch.zeros((),device=device); batches = 0; start_time=time.monotonic()
+    aux_bucket = torch.zeros((),device=device); load_bucket = torch.zeros(max(a.experts,1),device=device)
     while done < a.steps and (a.stop_after is None or done < a.stop_after):
         new_stage = bisect_right(ends,done)+1
         if new_stage != stage:
@@ -124,13 +127,20 @@ def main(a):
         with precision():
             logits = model(x)
             loss = F.cross_entropy(logits.flatten(0,1), y.reshape(-1), ignore_index=-1)
-        loss.backward(); opt.step()
+            # mean_ce stays the task loss; the MoE load-balancing term is logged separately.
+            total = loss if not a.experts else loss + a.moe_aux_coef * model.moe_aux
+        total.backward(); opt.step()
         done += 1
         bucket += loss.detach(); batches += 1
+        if a.experts: aux_bucket += model.moe_aux.detach(); load_bucket += model.moe_load
         if done % a.log_every == 0 or done == 1 or done in ends or done == a.stop_after:
             mean = bucket.item()/batches
             elapsed = time.monotonic()-start_time
             extra = {} if model.inject_alpha is None else {'inject_alpha': model.inject_alpha.item()}
+            if a.experts:
+                extra.update(moe_aux=aux_bucket.item()/batches,
+                             moe_load=[round(v,4) for v in (load_bucket/batches).tolist()])
+                aux_bucket.zero_(); load_bucket.zero_()
             emit('train',step=done,stage=stage,mean_ce=mean,lr=opt.param_groups[0]['lr'],**extra,
                  steps_per_second=batches/elapsed,
                  peak_gib=torch.cuda.max_memory_allocated(device)/2**30 if device.type=='cuda' else None)
@@ -182,6 +192,9 @@ def parse():
     p.add_argument('--arch', choices=['tied','untied'],default='tied')
     p.add_argument('--input-injection', choices=['none','scalar'],default='none',
                    help="scalar: each loop pass after the first reads h + alpha*x0 (one learned alpha, init 0).")
+    p.add_argument('--experts', type=int, default=0,
+                   help='0: dense MLP. E>=2: top-1 mixture of E experts, each the dense MLP size (same activated parameters).')
+    p.add_argument('--moe-aux-coef', type=float, default=0.01, help='Switch load-balancing loss coefficient.')
     p.add_argument('--inject-alpha-decay', type=float, default=0.01,
                    help='AdamW weight decay on alpha only (all other parameters keep 0.01).')
     p.add_argument('--curriculum', choices=CURRICULA,default='left')

@@ -137,6 +137,40 @@ class DecoderTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Decoder(**self.cfg, input_injection='vector')
 
+    def test_mixture_of_experts(self):
+        c = self.cfg; w, m = c['width'], c['mlp']
+        dense_mlp = w*m + m + m*w + w
+        torch.manual_seed(3); dense = Decoder(**c)
+        for e in (2, 4, 16):
+            with self.subTest(experts=e):
+                torch.manual_seed(3); net = Decoder(**c, experts=e).double()
+                total = sum(p.numel() for p in net.parameters())
+                base = sum(p.numel() for p in dense.parameters())
+                # Total grows by (E-1) MLPs + router; activated per token is one MLP + router.
+                self.assertEqual(total, base + (e-1)*dense_mlp + w*e)
+                moe = net.blocks[0].moe
+                net.train(); logits = net(self.ids)
+                self.assertTrue(torch.isfinite(logits).all())
+                self.assertAlmostEqual(net.moe_load.sum().item(), 1.0, places=6)
+                self.assertGreater(net.moe_aux.item(), 0.0)
+                (logits.logsumexp(-1).sum() + net.moe_aux).backward()
+                self.assertIsNotNone(moe.router.weight.grad); self.assertNotEqual(moe.router.weight.grad.abs().sum().item(), 0.0)
+                # Reference: each token goes through its argmax expert, scaled by that probability.
+                x = torch.randn(2, 5, w, dtype=torch.double)
+                with torch.no_grad():
+                    got = moe(x)
+                    pr = torch.softmax(moe.router(x), -1); g, i = pr.max(-1)
+                    ref = torch.stack([torch.stack([
+                        g[b, t] * (torch.nn.functional.gelu(x[b, t] @ moe.w1[i[b, t]] + moe.b1[i[b, t]], approximate='tanh')
+                                   @ moe.w2[i[b, t]] + moe.b2[i[b, t]]) for t in range(5)]) for b in range(2)])
+                torch.testing.assert_close(got, ref)
+                # Still causal.
+                net.eval(); changed = self.ids.clone(); changed[:, 3:] = (changed[:, 3:] + 1) % c['vocab']
+                with torch.no_grad():
+                    torch.testing.assert_close(net(self.ids)[:, :3], net(changed)[:, :3], rtol=0, atol=1e-12)
+        with self.assertRaises(ValueError):
+            Decoder(**c, experts=1)
+
     @unittest.skipUnless(torch.cuda.is_available(), 'CUDA not available')
     def test_cuda_padded_heads_match_cpu(self):
         cpu = Decoder(**self.cfg).eval()

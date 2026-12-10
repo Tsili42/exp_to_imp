@@ -34,18 +34,63 @@ class CausalSelfAttention(nn.Module):
         return self.resid_drop(self.out_proj(y))
 
 
+class MoE(nn.Module):
+    """Switch-style top-1 mixture of experts replacing the dense MLP.
+
+    Each expert has the dense MLP's shape (width -> mlp -> width), so every token activates exactly
+    the parameters of one dense MLP plus the router (width x experts). The expert output is scaled
+    by its router probability (as in Switch Transformer), which is how the router gets gradient.
+    No capacity limit: no token is dropped. `last_aux` holds the Switch load-balancing loss
+    E * sum_e f_e * P_e of the latest call (f_e: fraction of tokens sent to e, P_e: mean router prob);
+    `last_load` holds f (detached)."""
+
+    def __init__(self, width, mlp, experts):
+        super().__init__()
+        self.experts = experts
+        self.router = nn.Linear(width, experts, bias=False)
+        self.w1 = nn.Parameter(torch.empty(experts, width, mlp))
+        self.b1 = nn.Parameter(torch.zeros(experts, mlp))
+        self.w2 = nn.Parameter(torch.empty(experts, mlp, width))
+        self.b2 = nn.Parameter(torch.zeros(experts, width))
+        nn.init.normal_(self.w1, std=0.02)
+        nn.init.normal_(self.w2, std=0.02)
+        self.last_aux = None
+        self.last_load = None
+
+    def forward(self, x):
+        shape = x.shape
+        flat = x.reshape(-1, shape[-1])
+        probs = F.softmax(self.router(flat).float(), dim=-1)
+        gate, idx = probs.max(dim=-1)
+        load = torch.bincount(idx, minlength=self.experts)
+        frac = load.float() / idx.numel()
+        self.last_aux = self.experts * (frac.detach() * probs.mean(0)).sum()
+        self.last_load = frac.detach()
+        order = idx.argsort()
+        chunks = flat[order].split(load.tolist())
+        outs = [F.gelu(c @ self.w1[e] + self.b1[e], approximate="tanh") @ self.w2[e] + self.b2[e]
+                for e, c in enumerate(chunks)]
+        y = torch.empty((flat.size(0), shape[-1]), dtype=outs[0].dtype, device=flat.device)
+        y[order] = torch.cat(outs)
+        return (y * gate.unsqueeze(-1).to(y.dtype)).reshape(shape)
+
+
 class Block(nn.Module):
-    def __init__(self, width, heads, mlp, dropout):
+    def __init__(self, width, heads, mlp, dropout, experts=0):
         super().__init__()
         self.ln_1 = nn.LayerNorm(width)
         self.attn = CausalSelfAttention(width, heads, dropout)
         self.ln_2 = nn.LayerNorm(width)
-        self.fc = nn.Linear(width, mlp)
-        self.out_proj = nn.Linear(mlp, width)
+        self.moe = MoE(width, mlp, experts) if experts else None
+        if not experts:
+            self.fc = nn.Linear(width, mlp)
+            self.out_proj = nn.Linear(mlp, width)
         self.resid_drop = nn.Dropout(dropout)
 
     def forward(self, x):
         x = x + self.attn(self.ln_1(x))
+        if self.moe is not None:
+            return x + self.resid_drop(self.moe(self.ln_2(x)))
         # The tanh approximation is GPT-2's gelu_new.
         h = F.gelu(self.fc(self.ln_2(x)), approximate="tanh")
         return x + self.resid_drop(self.out_proj(h))
@@ -53,8 +98,11 @@ class Block(nn.Module):
 
 class Decoder(nn.Module):
     def __init__(self, vocab, context, width=512, heads=128, mlp=2048,
-                 loops=4, tied=True, dropout=0.1, layers_per_loop=1, input_injection='none'):
+                 loops=4, tied=True, dropout=0.1, layers_per_loop=1, input_injection='none', experts=0):
         super().__init__()
+        if experts < 0 or experts == 1:
+            raise ValueError("experts must be 0 (dense MLP) or >= 2")
+        self.experts = experts
         if min(vocab, context, width, heads, mlp, loops, layers_per_loop) < 1 or width % heads:
             raise ValueError("dimensions must be positive and width divisible by heads")
         self.context = context
@@ -73,15 +121,18 @@ class Decoder(nn.Module):
         self.wpe = nn.Embedding(context, width)
         self.emb_drop = nn.Dropout(dropout)
         self.blocks = nn.ModuleList(
-            Block(width, heads, mlp, dropout) for _ in range(layers_per_loop if tied else self.unrolled_depth)
+            Block(width, heads, mlp, dropout, experts) for _ in range(layers_per_loop if tied else self.unrolled_depth)
         )
         self.ln_f = nn.LayerNorm(width)
         self.lm_head = nn.Linear(width, vocab, bias=False)
         self.apply(self._init_weights)
         # GPT-2 residual-branch scaling uses effective (unrolled) depth.
         for block in self.blocks:
-            for proj in (block.attn.out_proj, block.out_proj):
-                nn.init.normal_(proj.weight, std=0.02 / math.sqrt(2 * self.unrolled_depth))
+            nn.init.normal_(block.attn.out_proj.weight, std=0.02 / math.sqrt(2 * self.unrolled_depth))
+            if block.moe is None:
+                nn.init.normal_(block.out_proj.weight, std=0.02 / math.sqrt(2 * self.unrolled_depth))
+            else:
+                nn.init.normal_(block.moe.w2, std=0.02 / math.sqrt(2 * self.unrolled_depth))
         self.lm_head.weight = self.wte.weight
 
     @staticmethod
@@ -101,5 +152,12 @@ class Decoder(nn.Module):
         for i in range(self.unrolled_depth):
             if self.inject_alpha is not None and i > 0 and i % self.layers_per_loop == 0:
                 x = x + self.inject_alpha * x0
-            x = self.blocks[i % self.layers_per_loop if self.tied else i](x)
+            block = self.blocks[i % self.layers_per_loop if self.tied else i]
+            x = block(x)
+            if block.moe is not None:
+                aux = block.moe.last_aux if i == 0 else aux + block.moe.last_aux
+                load = block.moe.last_load if i == 0 else load + block.moe.last_load
+        if self.experts:
+            # Mean over passes, so the coefficient does not scale with depth.
+            self.moe_aux, self.moe_load = aux / self.unrolled_depth, load / self.unrolled_depth
         return self.lm_head(self.ln_f(x))
