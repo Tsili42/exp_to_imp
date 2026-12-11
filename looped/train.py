@@ -12,6 +12,7 @@ import torch
 from torch.nn import functional as F
 
 from .data import CURRICULA, batch, evaluate
+from .loop_schedule import progressive_passes
 from .model import Decoder
 from .nextlat import LatentDynamics, nextlat_losses
 
@@ -42,6 +43,8 @@ def first_state_probe(model, args, stage, p, device):
 def main(a):
     if a.ood_diagnostics and a.curriculum != "left":
         raise ValueError("--ood-diagnostics probes q_k and requires left removal")
+    if a.loop_schedule == 'progressive' and (a.arch, a.curriculum, a.layers_per_loop) != ('tied', 'left', 1):
+        raise ValueError('progressive schedule is defined for one tied block and left removal')
     device = torch.device(a.device)
     torch.manual_seed(a.seed)
     if device.type == 'cuda':
@@ -80,6 +83,10 @@ def main(a):
     done = 0
     ends = stage_ends(a.steps, a.T if a.curriculum in ('left','right','inductive') else 1)
     arch_label = f'{a.arch}{a.loops}' if a.layers_per_loop == 1 else f'{a.arch}{a.layers_per_loop}x{a.loops}'
+    depths = [a.loops if a.loop_schedule == 'fixed' else progressive_passes(k, a.T, a.loops)
+              for k in range(1, len(ends) + 1)]
+    if a.loop_schedule != 'fixed':
+        arch_label += '-' + a.loop_schedule
     if a.input_injection != 'none':
         arch_label += '-inj'
     if a.experts:
@@ -92,7 +99,7 @@ def main(a):
     if a.ood_diagnostics or mixture_g is not None:
         run += f'-{a.train_distribution}'
     def emit(kind, **kw):
-        row = {'event':kind,'run':run,**kw}
+        row = {'event':kind,'run':run,'active_loops':model.active_loops,**kw}
         line = json.dumps(row, allow_nan=False, separators=(',',':'))
         sys.stdout.write(line + "\n"); sys.stdout.flush()
         with (a.out/'metrics.jsonl').open('a') as f:
@@ -106,6 +113,7 @@ def main(a):
         os.replace(tmp,ckpt)
     if a.resume:
         s = torch.load(ckpt, map_location='cpu', weights_only=True)
+        s['cfg'].setdefault('loop_schedule', 'fixed')
         s['cfg'].setdefault('layers_per_loop', 1)  # pre-stack checkpoints
         s['cfg'].setdefault('ood_diagnostics',False)
         s['cfg'].setdefault('train_distribution','uniform')
@@ -118,7 +126,8 @@ def main(a):
             torch.cuda.set_rng_state(s['cuda_rng'], device)
         stage, done = s['stage'], s['done']
         del s
-    emit('setup',config=cfg,done=done,parameters=sum(p.numel() for p in model.parameters()),
+    model.set_active_loops(depths[(stage or 1) - 1])  # includes mid-stage resume / eval-only resume
+    emit('setup',config=cfg,done=done,stage_passes=depths,parameters=sum(p.numel() for p in model.parameters()),
          unique_blocks=len(model.blocks), unrolled_depth=model.unrolled_depth,
          weight_decay_by_group=[(sum(q.numel() for q in g['params']), g['weight_decay']) for g in opt.param_groups],
          torch_version=str(torch.__version__),cuda=torch.version.cuda,
@@ -132,6 +141,7 @@ def main(a):
         if new_stage != stage:
             if stage is not None: opt = optimizer()
             stage = new_stage
+            model.set_active_loops(depths[stage - 1])
             emit('stage',step=done,stage=stage)
         x,y,_ = batch(a.n,a.T,a.batch_size,stage,a.curriculum,device,g,mixture_generator=mixture_g)
         opt.zero_grad(set_to_none=True)
@@ -224,6 +234,8 @@ def parse():
     p.add_argument('--nextlat-hidden', type=int, default=1024, help='Hidden width of the 3-layer latent dynamics MLP.')
     p.add_argument('--stage-eval', type=int, default=0,
                    help='If >0, full autoregressive evaluation (ID and p=0.8) on this many sequences at every stage end.')
+    p.add_argument('--loop-schedule', choices=['fixed', 'progressive'], default='fixed',
+                   help='progressive: left-prefix binary-tree depth for this horizon, capped at --loops')
     p.add_argument('--loop-norm', choices=['none','rms'], default='none',
                    help='rms: one shared per-token RMSNorm on the block output only when another pass follows.')
     p.add_argument('--experts', type=int, default=0,

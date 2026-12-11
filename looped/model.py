@@ -120,7 +120,8 @@ class Decoder(nn.Module):
         if min(vocab, context, width, heads, mlp, loops, layers_per_loop) < 1 or width % heads:
             raise ValueError("dimensions must be positive and width divisible by heads")
         self.context = context
-        self.loops = loops
+        self.loops = loops  # configured maximum, also fixes the residual init scale
+        self.active_loops = loops
         self.layers_per_loop = layers_per_loop
         self.unrolled_depth = layers_per_loop * loops
         self.tied = tied
@@ -162,25 +163,31 @@ class Decoder(nn.Module):
                 nn.init.zeros_(module.bias)
         # nn.LayerNorm defaults to unit scale and zero bias.
 
+    def set_active_loops(self, passes):
+        if not 1 <= passes <= self.loops or (not self.tied and passes != self.loops):
+            raise ValueError('variable pass counts require a tied stack and 1 <= passes <= loops')
+        self.active_loops = passes
+
     def forward(self, ids, return_hidden=False):
         if ids.ndim != 2 or not 0 < ids.size(1) <= self.context:
             raise ValueError("ids must be [batch,time] with 0 < time <= context")
         pos = torch.arange(ids.size(1), device=ids.device)
         x0 = x = self.emb_drop(self.wte(ids) + self.wpe(pos))
         # Two layers × four loops means A,B,A,B,A,B,A,B (A and B are distinct).
-        for i in range(self.unrolled_depth):
+        depth = self.active_loops * self.layers_per_loop
+        for i in range(depth):
             if self.inject_alpha is not None and i > 0 and i % self.layers_per_loop == 0:
                 x = x + self.inject_alpha * x0
             block = self.blocks[i % self.layers_per_loop if self.tied else i]
             x = block(x)
             if self.loop_norm is not None and i % self.layers_per_loop == self.layers_per_loop - 1 \
-                    and i < self.unrolled_depth - 1:
+                    and i < depth - 1:
                 x = self.loop_norm(x)
             if block.moe is not None:
                 aux = block.moe.last_aux if i == 0 else aux + block.moe.last_aux
                 load = block.moe.last_load if i == 0 else load + block.moe.last_load
         if self.experts:
             # Mean over passes, so the coefficient does not scale with depth.
-            self.moe_aux, self.moe_load = aux / self.unrolled_depth, load / self.unrolled_depth
+            self.moe_aux, self.moe_load = aux / depth, load / depth
         h = self.ln_f(x)
         return (self.lm_head(h), h) if return_hidden else self.lm_head(h)
