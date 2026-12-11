@@ -153,6 +153,15 @@ def main(a):
             with torch.no_grad(),precision():
                 probes = {name:first_state_probe(model,a,stage,p,device) for name,p in [('id',None),('ood',0.8)]}
             emit('probe',step=done,stage=stage,**probes)
+            if a.stage_eval:
+                # Full greedy autoregressive decode from symbols + q0 (no teacher states) at the end of every stage:
+                # paper_acc = token before the first EOS equals q_T (final-state accuracy after generating whatever
+                # trace the model emits); strict_acc = q_T immediately followed by EOS. Fixed seeds per stage/law.
+                with torch.no_grad(), precision():
+                    ev = {name: evaluate(model, a.n, a.T, stage, a.curriculum, device, seed=700000 + 100*stage + i,
+                                         examples=a.stage_eval, batch_size=a.batch_size, p=p)
+                          for i, (name, p) in enumerate([('id', None), ('ood', 0.8)])}
+                emit('stage_eval', step=done, stage=stage, examples_per_distribution=a.stage_eval, **ev)
             if a.ood_diagnostics:
                 from .fixed_distance import fixed_distance_probe
                 from .region_probe import region_probe, drift_probe
@@ -195,6 +204,8 @@ def parse():
     p.add_argument('--arch', choices=['tied','untied'],default='tied')
     p.add_argument('--input-injection', choices=['none','scalar'],default='none',
                    help="scalar: each loop pass after the first reads h + alpha*x0 (one learned alpha, init 0).")
+    p.add_argument('--stage-eval', type=int, default=0,
+                   help='If >0, full autoregressive evaluation (ID and p=0.8) on this many sequences at every stage end.')
     p.add_argument('--loop-norm', choices=['none','rms'], default='none',
                    help='rms: one shared per-token RMSNorm on the block output only when another pass follows.')
     p.add_argument('--experts', type=int, default=0,
