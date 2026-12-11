@@ -162,7 +162,7 @@ class Decoder(nn.Module):
                 nn.init.zeros_(module.bias)
         # nn.LayerNorm defaults to unit scale and zero bias.
 
-    def forward(self, ids):
+    def forward(self, ids, return_hidden=False):
         if ids.ndim != 2 or not 0 < ids.size(1) <= self.context:
             raise ValueError("ids must be [batch,time] with 0 < time <= context")
         pos = torch.arange(ids.size(1), device=ids.device)
@@ -182,4 +182,5 @@ class Decoder(nn.Module):
         if self.experts:
             # Mean over passes, so the coefficient does not scale with depth.
             self.moe_aux, self.moe_load = aux / self.unrolled_depth, load / self.unrolled_depth
-        return self.lm_head(self.ln_f(x))
+        h = self.ln_f(x)
+        return (self.lm_head(h), h) if return_hidden else self.lm_head(h)

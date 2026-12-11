@@ -52,6 +52,8 @@ def main():
     p.add_argument('--loops', type=int, nargs='+', required=True)
     p.add_argument('--seeds', required=True)
     p.add_argument('--experts', type=int, nargs='+', default=[0], help='0 = dense MLP; E>=2 = top-1 MoE with E experts')
+    p.add_argument('--variants', default=None,
+                   help='JSON object name -> list of extra train.py args; each run is repeated per variant (dir suffix -V<name>)')
     p.add_argument('--skip', nargs='*', default=[], help='T:loops:seedspec runs that already exist elsewhere')
     p.add_argument('--gpus', type=int, default=None)
     p.add_argument('--per-gpu', type=int, default=2)
@@ -61,8 +63,9 @@ def main():
     for s in a.skip:
         T, L, ss = s.split(':')
         skip |= {(int(T), int(L), x) for x in seeds(ss)}
-    jobs = [(n, T, L, s, e) for n in a.counters for T in a.lengths for L in a.loops for e in a.experts
-            for s in seeds(a.seeds) if (T, L, s) not in skip]
+    variants = json.loads(a.variants) if a.variants else {None: []}
+    jobs = [(n, T, L, s, e, v) for n in a.counters for T in a.lengths for L in a.loops for e in a.experts
+            for v in variants for s in seeds(a.seeds) if (T, L, s) not in skip]
     jobs.sort(key=lambda j: (-COST[j[2]] * j[1], -j[4]))
     gpus = a.gpus or int(subprocess.check_output(['nvidia-smi', '-L']).decode().count('GPU '))
     slots = [g for g in range(gpus) for _ in range(a.per_gpu)]
@@ -78,15 +81,15 @@ def main():
         for slot in range(len(slots)):
             if slot in running or not jobs:
                 continue
-            n, T, L, s, e = jobs.pop(0)
-            d = a.root / (f'C{n}-T{T}-L{L}-s{s}' if not e else f'C{n}-T{T}-L{L}-E{e}-s{s}')
+            n, T, L, s, e, v = jobs.pop(0)
+            d = a.root / ((f'C{n}-T{T}-L{L}-s{s}' if not e else f'C{n}-T{T}-L{L}-E{e}-s{s}') + (f'-V{v}' if v else ''))
             if done(d):
                 continue
             d.mkdir(parents=True, exist_ok=True)
             cmd = [sys.executable, '-u', '-m', 'looped.train', '--n', str(n), '--T', str(T), '--arch', 'tied',
                    '--layers-per-loop', '1', '--loops', str(L), '--curriculum', 'left',
                    '--train-distribution', 'uniform', '--ood-diagnostics', '--seed', str(s), '--out', str(d)]
-            cmd += (['--experts', str(e)] if e else []) + (['--resume'] if (d / 'last.pt').exists() else []) + a.extra
+            cmd += (['--experts', str(e)] if e else []) + (['--resume'] if (d / 'last.pt').exists() else []) + a.extra + variants[v]
             log = open(d / 'stdout.log', 'a')
             running[slot] = (subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
                                               env=dict(env, CUDA_VISIBLE_DEVICES=str(slots[slot]))), d, time.time())

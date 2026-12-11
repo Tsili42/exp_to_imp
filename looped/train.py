@@ -13,6 +13,7 @@ from torch.nn import functional as F
 
 from .data import CURRICULA, batch, evaluate
 from .model import Decoder
+from .nextlat import LatentDynamics, nextlat_losses
 
 
 def stage_ends(steps, stages):
@@ -64,6 +65,10 @@ def main(a):
     model = Decoder(2*a.n+1,context,a.width,a.heads,a.mlp,a.loops,a.arch == 'tied',a.dropout,
                     layers_per_loop=a.layers_per_loop,input_injection=a.input_injection,experts=a.experts,
                     loop_norm=a.loop_norm).to(device)
+    nextlat = a.nextlat_h > 0 or a.nextlat_kl > 0
+    if nextlat:
+        # Registered as a submodule so it is optimised, checkpointed and reset with everything else.
+        model.nextlat_dyn = LatentDynamics(a.width, a.nextlat_hidden).to(device)
     def optimizer():
         # Same AdamW for every parameter; only the input-injection scalar may get its own weight decay.
         alpha = [model.inject_alpha] if model.inject_alpha is not None else []
@@ -79,6 +84,8 @@ def main(a):
         arch_label += '-inj'
     if a.experts:
         arch_label += f'-moe{a.experts}'
+    if a.nextlat_h > 0 or a.nextlat_kl > 0:
+        arch_label += f'-nextlat{a.nextlat_h:g}-{a.nextlat_kl:g}-d{a.nextlat_d}'
     if a.loop_norm != 'none':
         arch_label += f'-{a.loop_norm}loopnorm'
     run = f'C{a.n}-T{a.T}-{arch_label}-{a.curriculum}-s{a.seed}'
@@ -118,6 +125,7 @@ def main(a):
          hardware=torch.cuda.get_device_name(device) if device.type=='cuda' else 'cpu',
          commit=os.getenv('SOURCE_REVISION'))
     bucket = torch.zeros((),device=device); batches = 0; start_time=time.monotonic()
+    nl_bucket = torch.zeros(2,device=device)
     aux_bucket = torch.zeros((),device=device); load_bucket = torch.zeros(max(a.experts,1),device=device)
     while done < a.steps and (a.stop_after is None or done < a.stop_after):
         new_stage = bisect_right(ends,done)+1
@@ -128,10 +136,14 @@ def main(a):
         x,y,_ = batch(a.n,a.T,a.batch_size,stage,a.curriculum,device,g,mixture_generator=mixture_g)
         opt.zero_grad(set_to_none=True)
         with precision():
-            logits = model(x)
+            logits, hidden = model(x, return_hidden=True)
             loss = F.cross_entropy(logits.flatten(0,1), y.reshape(-1), ignore_index=-1)
             # mean_ce stays the task loss; the MoE load-balancing term is logged separately.
             total = loss if not a.experts else loss + a.moe_aux_coef * model.moe_aux
+            if nextlat:
+                l_h, l_kl = nextlat_losses(model, model.nextlat_dyn, x, y, hidden, logits, a.nextlat_d)
+                total = total + a.nextlat_h * l_h + a.nextlat_kl * l_kl
+                nl_bucket += torch.stack((l_h.detach().float(), l_kl.detach().float()))
         total.backward(); opt.step()
         done += 1
         bucket += loss.detach(); batches += 1
@@ -140,6 +152,8 @@ def main(a):
             mean = bucket.item()/batches
             elapsed = time.monotonic()-start_time
             extra = {} if model.inject_alpha is None else {'inject_alpha': model.inject_alpha.item()}
+            if nextlat:
+                extra.update(nextlat_h=nl_bucket[0].item()/batches, nextlat_kl=nl_bucket[1].item()/batches); nl_bucket.zero_()
             if a.experts:
                 extra.update(moe_aux=aux_bucket.item()/batches,
                              moe_load=[round(v,4) for v in (load_bucket/batches).tolist()])
@@ -204,6 +218,10 @@ def parse():
     p.add_argument('--arch', choices=['tied','untied'],default='tied')
     p.add_argument('--input-injection', choices=['none','scalar'],default='none',
                    help="scalar: each loop pass after the first reads h + alpha*x0 (one learned alpha, init 0).")
+    p.add_argument('--nextlat-h', type=float, default=0.0, help='NextLat lambda_next-h (SmoothL1 next-latent loss); 0 = off.')
+    p.add_argument('--nextlat-kl', type=float, default=0.0, help='NextLat lambda_KL (KL with frozen head); 0 = off.')
+    p.add_argument('--nextlat-d', type=int, default=1, help='NextLat rollout horizon d.')
+    p.add_argument('--nextlat-hidden', type=int, default=1024, help='Hidden width of the 3-layer latent dynamics MLP.')
     p.add_argument('--stage-eval', type=int, default=0,
                    help='If >0, full autoregressive evaluation (ID and p=0.8) on this many sequences at every stage end.')
     p.add_argument('--loop-norm', choices=['none','rms'], default='none',
