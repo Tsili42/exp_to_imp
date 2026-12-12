@@ -7,6 +7,27 @@ from torch import nn
 from torch.nn import functional as F
 
 
+def pooled_attention_stats(q, k, scale):
+    """Pre-dropout H(mean_heads A) in nats and diagonal mass, [2, time].
+
+    Reconstruct only the auxiliary branch from the same Q/K as causal SDPA.
+    Its value path and dropout RNG stay unchanged. Keep the original scale even
+    for padded CUDA heads. Average over examples *after* taking row entropy.
+    """
+    with torch.autocast(device_type=q.device.type, enabled=False):
+        if q.dtype in (torch.float16, torch.bfloat16):
+            q, k = q.float(), k.float()
+        t = q.size(-2)
+        scores = q @ k.transpose(-2, -1)
+        future = torch.ones(t, t, device=q.device, dtype=torch.bool).triu_(1)
+        scores.mul_(scale).masked_fill_(future, float('-inf'))
+        p = scores.softmax(dim=-1).mean(dim=1)  # [batch, query, key]
+        # Clamp only inside the logarithm: masked entries contribute exactly 0.
+        entropy = -(p * p.clamp_min(torch.finfo(p.dtype).tiny).log()).sum(-1)
+        diagonal = p.detach().diagonal(dim1=-2, dim2=-1)
+        return torch.stack((entropy.mean(0), diagonal.mean(0)))
+
+
 class CausalSelfAttention(nn.Module):
     def __init__(self, width, heads, dropout):
         super().__init__()
@@ -18,7 +39,7 @@ class CausalSelfAttention(nn.Module):
         self.out_proj = nn.Linear(width, width)
         self.resid_drop = nn.Dropout(dropout)
 
-    def forward(self, x):
+    def forward(self, x, attention_stats=None):
         b, t, w = x.shape
         qkv = self.qkv(x).reshape(b, t, 3, self.heads, self.head_dim)
         # Align tiny CUDA heads for fused SDPA. Padding only the activations
@@ -26,6 +47,8 @@ class CausalSelfAttention(nn.Module):
         if qkv.is_cuda and self.head_dim % 8:
             qkv = F.pad(qkv, (0, -self.head_dim % 8))
         q, k, v = (part.transpose(1, 2) for part in qkv.unbind(2))
+        if attention_stats is not None:
+            attention_stats.append(pooled_attention_stats(q, k, self.scale))
         y = F.scaled_dot_product_attention(
             q, k, v, is_causal=True, scale=self.scale,
             dropout_p=self.dropout if self.training else 0.0,
@@ -100,8 +123,8 @@ class Block(nn.Module):
             self.out_proj = nn.Linear(mlp, width)
         self.resid_drop = nn.Dropout(dropout)
 
-    def forward(self, x):
-        x = x + self.attn(self.ln_1(x))
+    def forward(self, x, attention_stats=None):
+        x = x + self.attn(self.ln_1(x), attention_stats=attention_stats)
         if self.moe is not None:
             return x + self.resid_drop(self.moe(self.ln_2(x)))
         # The tanh approximation is GPT-2's gelu_new.
@@ -168,7 +191,7 @@ class Decoder(nn.Module):
             raise ValueError('variable pass counts require a tied stack and 1 <= passes <= loops')
         self.active_loops = passes
 
-    def forward(self, ids, return_hidden=False):
+    def forward(self, ids, return_hidden=False, *, attention_stats=None):
         if ids.ndim != 2 or not 0 < ids.size(1) <= self.context:
             raise ValueError("ids must be [batch,time] with 0 < time <= context")
         pos = torch.arange(ids.size(1), device=ids.device)
@@ -179,7 +202,7 @@ class Decoder(nn.Module):
             if self.inject_alpha is not None and i > 0 and i % self.layers_per_loop == 0:
                 x = x + self.inject_alpha * x0
             block = self.blocks[i % self.layers_per_loop if self.tied else i]
-            x = block(x)
+            x = block(x, attention_stats=attention_stats)
             if self.loop_norm is not None and i % self.layers_per_loop == self.layers_per_loop - 1 \
                     and i < depth - 1:
                 x = self.loop_norm(x)

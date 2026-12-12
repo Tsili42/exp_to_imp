@@ -3,6 +3,7 @@ import argparse
 from bisect import bisect_right
 from contextlib import nullcontext
 import json
+import math
 import os
 from pathlib import Path
 import time
@@ -42,6 +43,8 @@ def first_state_probe(model, args, stage, p, device):
 
 
 def main(a):
+    if not math.isfinite(a.attention_entropy) or a.attention_entropy < 0:
+        raise ValueError('--attention-entropy must be a finite nonnegative coefficient')
     if a.switch_eval < 0 or a.stage_eval < 0:
         raise ValueError('Evaluation counts must be nonnegative')
     if a.switch_eval and a.position_transfer == 'none':
@@ -114,6 +117,8 @@ def main(a):
         arch_label += f'-{a.loop_norm}loopnorm'
     if a.position_transfer != 'none':
         arch_label += '-pos-' + a.position_transfer
+    if a.attention_entropy:
+        arch_label += f'-attnent{a.attention_entropy:g}'
     run = f'C{a.n}-T{a.T}-{arch_label}-{a.curriculum}-s{a.seed}'
     if a.ood_diagnostics or a.bias_sweep or mixture_g is not None:
         run += f'-{a.train_distribution}'
@@ -132,6 +137,7 @@ def main(a):
         os.replace(tmp,ckpt)
     if a.resume:
         s = torch.load(ckpt, map_location='cpu', weights_only=True)
+        s['cfg'].setdefault('attention_entropy', 0.)
         s['cfg'].setdefault('position_transfer','none')
         s['cfg'].setdefault('bias_sweep',False)
         s['cfg'].setdefault('switch_eval',0)
@@ -157,6 +163,10 @@ def main(a):
          commit=os.getenv('SOURCE_REVISION'))
     bucket = torch.zeros((),device=device); batches = 0; start_time=time.monotonic()
     nl_bucket = torch.zeros(2,device=device)
+    if a.attention_entropy:
+        # Rows: layers. Columns: H, self mass, H at q0, self mass at q0.
+        attn_bucket = torch.zeros(model.unrolled_depth, 4, device=device)
+        total_bucket = torch.zeros((), device=device)
     aux_bucket = torch.zeros((),device=device); load_bucket = torch.zeros(max(a.experts,1),device=device)
     while done < a.steps and (a.stop_after is None or done < a.stop_after):
         new_stage = bisect_right(ends,done)+1
@@ -176,7 +186,8 @@ def main(a):
         x,y,_ = batch(a.n,a.T,a.batch_size,stage,a.curriculum,device,g,mixture_generator=mixture_g)
         opt.zero_grad(set_to_none=True)
         with precision():
-            logits, hidden = model(x, return_hidden=True)
+            attention_stats = [] if a.attention_entropy else None
+            logits, hidden = model(x, return_hidden=True, attention_stats=attention_stats)
             loss = F.cross_entropy(logits.flatten(0,1), y.reshape(-1), ignore_index=-1)
             # mean_ce stays the task loss; the MoE load-balancing term is logged separately.
             total = loss if not a.experts else loss + a.moe_aux_coef * model.moe_aux
@@ -184,6 +195,13 @@ def main(a):
                 l_h, l_kl = nextlat_losses(model, model.nextlat_dyn, x, y, hidden, logits, a.nextlat_d)
                 total = total + a.nextlat_h * l_h + a.nextlat_kl * l_kl
                 nl_bucket += torch.stack((l_h.detach().float(), l_kl.detach().float()))
+            if attention_stats is not None:
+                stats = torch.stack(attention_stats)  # [layers, (entropy, self mass), query]
+                # Uniform average across layers and all unpadded query positions.
+                total = total + a.attention_entropy * stats[:, 0].mean()
+                detached = stats.detach()
+                attn_bucket[:len(stats)] += torch.cat((detached.mean(-1), detached[:, :, a.T]), dim=1)
+                total_bucket += total.detach()
         total.backward(); opt.step()
         done += 1
         bucket += loss.detach(); batches += 1
@@ -192,6 +210,13 @@ def main(a):
             mean = bucket.item()/batches
             elapsed = time.monotonic()-start_time
             extra = {} if model.inject_alpha is None else {'inject_alpha': model.inject_alpha.item()}
+            if a.attention_entropy:
+                avg = attn_bucket[:len(attention_stats)] / batches
+                ent, diag, q0_ent, q0_diag = avg.mean(0).tolist()
+                extra.update(mean_attention_entropy=ent, mean_self_mass=diag,
+                             q0_entropy=q0_ent, q0_self_mass=q0_diag,
+                             layer_entropy=avg[:, 0].tolist(), mean_total=total_bucket.item()/batches)
+                attn_bucket.zero_(); total_bucket.zero_()
             if nextlat:
                 extra.update(nextlat_h=nl_bucket[0].item()/batches, nextlat_kl=nl_bucket[1].item()/batches); nl_bucket.zero_()
             if a.experts:
@@ -257,6 +282,8 @@ def parse():
     p.add_argument('--train-distribution', choices=['uniform','broad'],default='uniform')
     p.add_argument('--ood-diagnostics',action='store_true',help='Measure fixed-distance, regional shifts and final bias sweep for left removal.')
     p.add_argument('--bias-sweep', action='store_true', help='Final evaluation at p=.2,.4,.6 as well as uniform and .8.')
+    p.add_argument('--attention-entropy', type=float, default=0., metavar='LAMBDA',
+                   help='Add LAMBDA times entropy (nats) of mean pre-dropout attention across heads, diagonal included.')
     p.add_argument('--position-transfer', choices=['none','retained'], default='none',
                    help='Carry learned positions with surviving state tokens at a left/right stage change.')
     p.add_argument('--switch-eval', type=int, default=0,
