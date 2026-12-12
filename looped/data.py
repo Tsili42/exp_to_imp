@@ -72,7 +72,8 @@ def batch(n, T, B, stage, curriculum, device, generator, p=None, *, mixture_gene
 
 
 @torch.no_grad()
-def evaluate(model, n, T, stage, curriculum, device, seed, examples=640, batch_size=128, p=None):
+def evaluate(model, n, T, stage, curriculum, device, seed, examples=640, batch_size=128, p=None,
+             *, expected_length=None):
     """Greedy decode from symbols + q_0 (never from teacher states).
 
     model(tokens) must return logits [B,L,V] or an object with .logits;
@@ -85,7 +86,10 @@ def evaluate(model, n, T, stage, curriculum, device, seed, examples=640, batch_s
     first_acc: first new token matches q_T. strict_acc: q_T then EOS.
     mean_emitted_length counts new tokens including first EOS, or the cap
     if no EOS. eos_rate is the fraction emitting EOS before/at the cap.
-    All metrics use the full denominator, not just completed examples.
+    If expected_length is given, also report the fraction stopping at that
+    length (including EOS), and the fraction doing so with the correct q_T.
+    This never forces a length or changes the model input. All metrics use
+    the full denominator, not just completed examples.
     """
     _check(n, T, stage, curriculum)
     if examples < 1 or batch_size < 1:
@@ -95,7 +99,7 @@ def evaluate(model, n, T, stage, curriculum, device, seed, examples=640, batch_s
     gen = torch.Generator(device=device).manual_seed(seed)
     eos, cap = 2*n, 10*T+1
     # Device counters, transferred to host once at the end.
-    totals = torch.zeros(5, device=device, dtype=torch.long)
+    totals = torch.zeros(5 if expected_length is None else 7, device=device, dtype=torch.long)
     was_training = model.training
     model.eval()
     try:
@@ -119,6 +123,9 @@ def evaluate(model, n, T, stage, curriculum, device, seed, examples=640, batch_s
                     totals[2] += (nxt == final).sum()
                 totals[3] += len(nxt)
                 totals[4] += done.sum()
+                if j+1 == expected_length:
+                    totals[5] += done.sum()
+                    totals[6] += pre_eos_ok.sum()
                 # Select survivors only once, avoiding wasted model forwards on
                 # finished rows. Every survivor is still at the same time step.
                 keep = (~done).nonzero(as_tuple=True)[0]
@@ -129,4 +136,6 @@ def evaluate(model, n, T, stage, curriculum, device, seed, examples=640, batch_s
     finally:
         model.train(was_training)
     keys = ('paper_acc', 'strict_acc', 'first_acc', 'mean_emitted_length', 'eos_rate')
+    if expected_length is not None:
+        keys += ('length_rate', 'length_and_final_acc')
     return {key: value / examples for key, value in zip(keys, totals.tolist())}

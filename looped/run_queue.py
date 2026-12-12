@@ -39,7 +39,8 @@ def archive(d):
     print('RESULT ' + json.dumps(dict(run=d.name, n=cfg['n'], T=cfg['T'], loops=cfg['loops'], seed=cfg['seed'],
                                       commit=ev[0].get('commit'), step=ev[-1]['step'], strict=scores)), flush=True)
     enc = base64.b64encode(gzip.compress(raw, mtime=0)).decode(); sha = hashlib.sha256(raw).hexdigest()
-    parts = [enc[i:i + 4000] for i in range(0, len(enc), 4000)]
+    # Leave room for the archive header and longer variant names in a 4 KiB log record.
+    parts = [enc[i:i + 3200] for i in range(0, len(enc), 3200)]
     for i, p in enumerate(parts):
         print(f'RUN_ARCHIVE {d.name} {sha} {i} {len(parts)} {p}', flush=True)
 
@@ -50,6 +51,9 @@ def main():
     p.add_argument('--counters', type=int, nargs='+', required=True)
     p.add_argument('--lengths', type=int, nargs='+', required=True)
     p.add_argument('--loops', type=int, nargs='+', required=True)
+    p.add_argument('--arch', choices=['tied', 'untied'], default='tied')
+    p.add_argument('--final-sweep-only', action='store_true',
+                   help='Keep the final p sweep without left-specific region probes (supports right removal).')
     p.add_argument('--seeds', required=True)
     p.add_argument('--experts', type=int, nargs='+', default=[0], help='0 = dense MLP; E>=2 = top-1 MoE with E experts')
     p.add_argument('--variants', default=None,
@@ -57,7 +61,7 @@ def main():
     p.add_argument('--skip', nargs='*', default=[], help='T:loops:seedspec runs that already exist elsewhere')
     p.add_argument('--gpus', type=int, default=None)
     p.add_argument('--per-gpu', type=int, default=2)
-    p.add_argument('--extra', nargs=argparse.REMAINDER, default=[], help='extra train.py args (smoke only)')
+    p.add_argument('--extra', nargs=argparse.REMAINDER, default=[], help='common train.py args')
     a = p.parse_args()
     skip = set()
     for s in a.skip:
@@ -86,9 +90,10 @@ def main():
             if done(d):
                 continue
             d.mkdir(parents=True, exist_ok=True)
-            cmd = [sys.executable, '-u', '-m', 'looped.train', '--n', str(n), '--T', str(T), '--arch', 'tied',
-                   '--layers-per-loop', '1', '--loops', str(L), '--curriculum', 'left',
-                   '--train-distribution', 'uniform', '--ood-diagnostics', '--seed', str(s), '--out', str(d)]
+            cmd = [sys.executable, '-u', '-m', 'looped.train', '--n', str(n), '--T', str(T), '--arch', a.arch,
+                   '--layers-per-loop', '1', '--loops', str(L), '--train-distribution', 'uniform',
+                   '--bias-sweep' if a.final_sweep_only else '--ood-diagnostics',
+                   '--seed', str(s), '--out', str(d)]
             cmd += (['--experts', str(e)] if e else []) + (['--resume'] if (d / 'last.pt').exists() else []) + a.extra + variants[v]
             log = open(d / 'stdout.log', 'a')
             running[slot] = (subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,

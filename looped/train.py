@@ -15,6 +15,7 @@ from .data import CURRICULA, batch, evaluate
 from .loop_schedule import progressive_passes
 from .model import Decoder
 from .nextlat import LatentDynamics, nextlat_losses
+from .position_transfer import transfer_retained_
 
 
 def stage_ends(steps, stages):
@@ -41,6 +42,12 @@ def first_state_probe(model, args, stage, p, device):
 
 
 def main(a):
+    if a.switch_eval < 0 or a.stage_eval < 0:
+        raise ValueError('Evaluation counts must be nonnegative')
+    if a.switch_eval and a.position_transfer == 'none':
+        raise ValueError('--switch-eval requires --position-transfer retained')
+    if a.position_transfer != 'none' and a.curriculum not in ('left','right'):
+        raise ValueError('Position transfer and switch evaluation require left or right removal')
     if a.ood_diagnostics and a.curriculum != "left":
         raise ValueError("--ood-diagnostics probes q_k and requires left removal")
     if a.loop_schedule == 'progressive' and (a.arch, a.curriculum, a.layers_per_loop) != ('tied', 'left', 1):
@@ -78,6 +85,16 @@ def main(a):
         rest = [q for q in model.parameters() if all(q is not x for x in alpha)]
         groups = [dict(params=rest, weight_decay=0.01)] + ([dict(params=alpha, weight_decay=a.inject_alpha_decay)] if alpha else [])
         return torch.optim.AdamW(groups, lr=a.lr, betas=(0.9,0.95), fused=device.type=='cuda')
+    def switch_scores(k):
+        # Same prompts and NEW length on both sides of the copy. evaluate() runs
+        # in eval mode with a private generator and never constrains decoding.
+        if not a.switch_eval:
+            return None
+        with precision():
+            return evaluate(model, a.n, a.T, k, a.curriculum, device,
+                            seed=800000+k, examples=a.switch_eval, batch_size=a.batch_size,
+                            expected_length=a.T-k+2)
+
     opt = optimizer()
     stage = None
     done = 0
@@ -95,8 +112,10 @@ def main(a):
         arch_label += f'-nextlat{a.nextlat_h:g}-{a.nextlat_kl:g}-d{a.nextlat_d}'
     if a.loop_norm != 'none':
         arch_label += f'-{a.loop_norm}loopnorm'
+    if a.position_transfer != 'none':
+        arch_label += '-pos-' + a.position_transfer
     run = f'C{a.n}-T{a.T}-{arch_label}-{a.curriculum}-s{a.seed}'
-    if a.ood_diagnostics or mixture_g is not None:
+    if a.ood_diagnostics or a.bias_sweep or mixture_g is not None:
         run += f'-{a.train_distribution}'
     def emit(kind, **kw):
         row = {'event':kind,'run':run,'active_loops':model.active_loops,**kw}
@@ -113,6 +132,9 @@ def main(a):
         os.replace(tmp,ckpt)
     if a.resume:
         s = torch.load(ckpt, map_location='cpu', weights_only=True)
+        s['cfg'].setdefault('position_transfer','none')
+        s['cfg'].setdefault('bias_sweep',False)
+        s['cfg'].setdefault('switch_eval',0)
         s['cfg'].setdefault('loop_schedule', 'fixed')
         s['cfg'].setdefault('layers_per_loop', 1)  # pre-stack checkpoints
         s['cfg'].setdefault('ood_diagnostics',False)
@@ -139,7 +161,15 @@ def main(a):
     while done < a.steps and (a.stop_after is None or done < a.stop_after):
         new_stage = bisect_right(ends,done)+1
         if new_stage != stage:
-            if stage is not None: opt = optimizer()
+            if stage is not None:
+                if new_stage != stage + 1:
+                    raise ValueError('Expected a single stage transition')
+                if a.position_transfer == 'retained':
+                    before = switch_scores(new_stage)
+                    first, last = transfer_retained_(model.wpe.weight, a.T, new_stage, a.curriculum)
+                    emit('position_transfer', step=done, stage=new_stage, first_dest=first, last_dest=last,
+                         before=before, after=switch_scores(new_stage))
+                opt = optimizer()
             stage = new_stage
             model.set_active_loops(depths[stage - 1])
             emit('stage',step=done,stage=stage)
@@ -183,7 +213,8 @@ def main(a):
                 # trace the model emits); strict_acc = q_T immediately followed by EOS. Fixed seeds per stage/law.
                 with torch.no_grad(), precision():
                     ev = {name: evaluate(model, a.n, a.T, stage, a.curriculum, device, seed=700000 + 100*stage + i,
-                                         examples=a.stage_eval, batch_size=a.batch_size, p=p)
+                                         examples=a.stage_eval, batch_size=a.batch_size, p=p,
+                                         expected_length=a.T-stage+2 if a.curriculum in ('left','right') else None)
                           for i, (name, p) in enumerate([('id', None), ('ood', 0.8)])}
                 emit('stage_eval', step=done, stage=stage, examples_per_distribution=a.stage_eval, **ev)
             if a.ood_diagnostics:
@@ -205,7 +236,7 @@ def main(a):
         scores = {name:evaluate(model,a.n,a.T,stage,a.curriculum,device,seed=900000+i,
                                 examples=a.eval_examples,batch_size=a.batch_size,p=p)
                   for i,(name,p) in enumerate([('id',None),('ood',0.8)])}
-        if a.ood_diagnostics:
+        if a.ood_diagnostics or a.bias_sweep:
             # Retain the original uniform and p=.8 test inputs; new p cells have their own
             # fixed seeds shared across training arms, independent of all training/probe RNGs.
             sweep = {'uniform':scores['id'], '0.8':scores['ood']}
@@ -225,6 +256,11 @@ def parse():
         p.add_argument('--'+name,type=typ,default=default)
     p.add_argument('--train-distribution', choices=['uniform','broad'],default='uniform')
     p.add_argument('--ood-diagnostics',action='store_true',help='Measure fixed-distance, regional shifts and final bias sweep for left removal.')
+    p.add_argument('--bias-sweep', action='store_true', help='Final evaluation at p=.2,.4,.6 as well as uniform and .8.')
+    p.add_argument('--position-transfer', choices=['none','retained'], default='none',
+                   help='Carry learned positions with surviving state tokens at a left/right stage change.')
+    p.add_argument('--switch-eval', type=int, default=0,
+                   help='IID greedy evaluations per side of a retained-position copy, before any new update.')
     p.add_argument('--arch', choices=['tied','untied'],default='tied')
     p.add_argument('--input-injection', choices=['none','scalar'],default='none',
                    help="scalar: each loop pass after the first reads h + alpha*x0 (one learned alpha, init 0).")
