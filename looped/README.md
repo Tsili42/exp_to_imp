@@ -20,6 +20,21 @@ Final evaluation is greedy from **symbols + q0 only** on 4,096 held-out sequence
 
 [Completed looped pilot: per-seed results and stage histories](results/pilot/README.md).
 
+### Recursive CoT, gradual left removal (Version B)
+
+Select `--curriculum recursive-left` with `python -m looped.train`. For example, the following command is a configuration example, **not a reported experiment**:
+
+```sh
+python -m looped.train --n 3 --T 25 --arch tied --loops 4 --curriculum recursive-left \
+    --stage-eval 4096 --bias-sweep --seed 42 --out ./runs/c3-t25-recursive-left-s42
+```
+
+- Split `[0,T)` recursively at the floor midpoint. Each internal node returns the residue of its own span, encoded as a state token `n + residue`. Execute shortest spans first, breaking equal-length ties left to right. Stage 1 has `T-1` returns. Each transition removes **one** non-root return and replaces it in its parent's arguments with its ordered operands. For example, with `T=8` the first four-symbol parent reads `[a,b]`, then `[x1,x2,b]`, then `[x1,x2,x3,x4]`. Stage logs specify every frame's half-open span and argument indices in `[symbols | active returns]` (zero-based).
+- One batch contains `B` trees, not `B` node examples. Each surviving node is a separate causal batch row `[arguments, q0]` with positions starting at zero. Its query `q0=n` predicts the return. The root row additionally supplies its return to predict EOS. Only these targets contribute to mean CE; right padding is ignored and cannot be read by earlier positions. Parents **re-embed discrete token IDs** (teacher-forced during training); they never receive contextualized child states, global position IDs, or cached keys/values. This is isolation by separate contexts, not a sparse mask on the final query alone.
+- For `T>=2` and `steps>=T`, use the usual `T` update slots, merging the last two into one direct-answer stage. At `T=25` and 50,000 steps this is 23 stages of 2,000 updates and a 4,000-update dense finish. Reset AdamW only at actual stage changes. Loop count is fixed. The final batch and greedy decode use the usual unconstrained `symbols, q0 → qT, EOS` task; no tree arguments are needed at inference.
+- `--stage-eval N` evaluates whole greedy rollouts on uniform and p=.8 inputs. The driver schedules one full-vocabulary prediction per non-root node. A wrong state is passed on, not corrected; a non-state ends that tree as a failure. The root generates freely to EOS or the standard cap. `paper_acc` scores the final state before EOS (a root must emit an answer when there are child calls); `length_and_final_acc` also requires the scheduled length, `T-stage+1` including EOS. While child calls remain, `strict_acc` (direct-answer success) is necessarily zero; `recursive_strict_acc` scores correct qT then EOS at the root after the rollout, and `root_first_acc` replaces the flat `first_acc` diagnostic. An early child EOS counts toward `eos_rate` and emitted length but never earns answer credit. Standard final evaluation and `--bias-sweep` are unchanged. There is no flat prefix probe in this curriculum.
+- Use `--final-sweep-only` if passing this flag through `run_queue.py --extra`, since the default queue requests left-prefix diagnostics. Position transfer, progressive depth, left-prefix diagnostics, attention-entropy regularization, NextLat and MoE are not supported for these local frames.
+
 ### Inductive internalization (T=25)
 
 `--curriculum inductive` implements the paper's unpadded **linear composition** curriculum (Appendix E): at stride `k` the targets after the input and q0 are `q_k, q_2k, ..., q_(floor(T/k)*k), EOS`. Do not append q_T unless k divides T. Stage 1 supervises the full trace; stage 2 at T=25 ends at q24; stage 25 supervises only q25 then EOS. Four tied passes are active throughout. All other settings and evaluation seeds match the left-removal pilot.

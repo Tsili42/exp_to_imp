@@ -17,6 +17,7 @@ from .loop_schedule import progressive_passes
 from .model import Decoder
 from .nextlat import LatentDynamics, nextlat_losses
 from .position_transfer import transfer_retained_
+from .recursive import frames
 
 
 def stage_ends(steps, stages):
@@ -24,6 +25,17 @@ def stage_ends(steps, stages):
         raise ValueError('Need at least one update per stage')
     base, extra = divmod(steps, stages)
     return [i * base + max(0, i - (stages - extra)) for i in range(1, stages+1)]
+
+
+def curriculum_ends(steps, T, curriculum):
+    if curriculum == 'recursive-left':
+        if T < 2:
+            raise ValueError('recursive-left requires T >= 2')
+        # T-1 active nodes initially. No extra optimizer reset for the
+        # additional direct-answer budget after the last contraction.
+        slots = stage_ends(steps, T)
+        return slots[:-2] + [steps]
+    return stage_ends(steps, T if curriculum in ('left', 'right', 'inductive') else 1)
 
 
 def first_state_probe(model, args, stage, p, device):
@@ -55,6 +67,10 @@ def main(a):
         raise ValueError("--ood-diagnostics probes q_k and requires left removal")
     if a.loop_schedule == 'progressive' and (a.arch, a.curriculum, a.layers_per_loop) != ('tied', 'left', 1):
         raise ValueError('progressive schedule is defined for one tied block and left removal')
+    recursive = a.curriculum == 'recursive-left'
+    if recursive and (a.experts or a.attention_entropy or a.nextlat_h or a.nextlat_kl):
+        raise ValueError('recursive-left uses isolated padded frames; MoE, attention entropy and NextLat require flat traces')
+    ends = curriculum_ends(a.steps, a.T, a.curriculum)
     device = torch.device(a.device)
     torch.manual_seed(a.seed)
     if device.type == 'cuda':
@@ -101,7 +117,6 @@ def main(a):
     opt = optimizer()
     stage = None
     done = 0
-    ends = stage_ends(a.steps, a.T if a.curriculum in ('left','right','inductive') else 1)
     arch_label = f'{a.arch}{a.loops}' if a.layers_per_loop == 1 else f'{a.arch}{a.layers_per_loop}x{a.loops}'
     depths = [a.loops if a.loop_schedule == 'fixed' else progressive_passes(k, a.T, a.loops)
               for k in range(1, len(ends) + 1)]
@@ -182,7 +197,12 @@ def main(a):
                 opt = optimizer()
             stage = new_stage
             model.set_active_loops(depths[stage - 1])
-            emit('stage',step=done,stage=stage)
+            details = {}
+            if recursive:
+                plan = frames(a.T, stage)
+                details = dict(end_step=ends[stage-1], explicit_states=len(plan),
+                               frames=[dict(f._asdict()) for f in plan])
+            emit('stage',step=done,stage=stage,**details)
         x,y,_ = batch(a.n,a.T,a.batch_size,stage,a.curriculum,device,g,mixture_generator=mixture_g)
         opt.zero_grad(set_to_none=True)
         with precision():
@@ -229,17 +249,21 @@ def main(a):
             bucket.zero_(); batches=0; start_time=time.monotonic()
         if done in ends:
             model.eval()
-            with torch.no_grad(),precision():
-                probes = {name:first_state_probe(model,a,stage,p,device) for name,p in [('id',None),('ood',0.8)]}
-            emit('probe',step=done,stage=stage,**probes)
+            if not recursive:  # a local subtree return isn't a prefix probe
+                with torch.no_grad(),precision():
+                    probes = {name:first_state_probe(model,a,stage,p,device) for name,p in [('id',None),('ood',0.8)]}
+                emit('probe',step=done,stage=stage,**probes)
             if a.stage_eval:
                 # Full greedy autoregressive decode from symbols + q0 (no teacher states) at the end of every stage:
                 # paper_acc = token before the first EOS equals q_T (final-state accuracy after generating whatever
                 # trace the model emits); strict_acc = q_T immediately followed by EOS. Fixed seeds per stage/law.
+                expected = a.T-stage+2 if a.curriculum in ('left', 'right') else None
+                if recursive:
+                    expected = len(frames(a.T, stage)) + 1  # includes EOS
                 with torch.no_grad(), precision():
                     ev = {name: evaluate(model, a.n, a.T, stage, a.curriculum, device, seed=700000 + 100*stage + i,
                                          examples=a.stage_eval, batch_size=a.batch_size, p=p,
-                                         expected_length=a.T-stage+2 if a.curriculum in ('left','right') else None)
+                                         expected_length=expected)
                           for i, (name, p) in enumerate([('id', None), ('ood', 0.8)])}
                 emit('stage_eval', step=done, stage=stage, examples_per_distribution=a.stage_eval, **ev)
             if a.ood_diagnostics:
@@ -306,7 +330,8 @@ def parse():
     p.add_argument('--moe-aux-coef', type=float, default=0.01, help='Switch load-balancing loss coefficient.')
     p.add_argument('--inject-alpha-decay', type=float, default=0.01,
                    help='AdamW weight decay on alpha only (all other parameters keep 0.01).')
-    p.add_argument('--curriculum', choices=CURRICULA,default='left')
+    p.add_argument('--curriculum', choices=CURRICULA,default='left',
+                   help='recursive-left: isolated balanced-tree returns; remove one shortest span, leftmost first, per stage')
     p.add_argument('--precision',choices=['bf16','fp32'],default='bf16'); p.add_argument('--device',default='cuda')
     p.add_argument('--out',type=Path,required=True); p.add_argument('--resume',action='store_true')
     return p.parse_args()

@@ -3,7 +3,13 @@
 import torch
 
 
-CURRICULA = ('left', 'right', 'inductive', 'none', 'cot')
+if __package__:
+    from .recursive import frames, prompt, teacher_frames
+else:  # unittest discovery with looped/ on sys.path
+    from recursive import frames, prompt, teacher_frames
+
+
+CURRICULA = ('left', 'right', 'inductive', 'none', 'cot', 'recursive-left')
 
 
 def _check(n, T, stage, curriculum):
@@ -25,7 +31,10 @@ def _symbols(n, T, B, device, generator, p):
 
 
 def batch(n, T, B, stage, curriculum, device, generator, p=None, *, mixture_generator=None):
-    """Return (x, y, final_token), all long tensors, shapes [B,L], [B,L], [B].
+    """Return (x, y, final_token), all long tensors, normally [B,L], [B,L], [B].
+
+    Recursive-left uses B*(T-stage) independent local rows for x and y, with
+    right padding ignored in y. final_token always has one entry per tree.
 
     x starts with T symbols then q_0=n. Left exposes q_stage..q_T, right
     exposes q_1..q_(T-stage),q_T; cot always exposes all, none only q_T.
@@ -51,6 +60,8 @@ def batch(n, T, B, stage, curriculum, device, generator, p=None, *, mixture_gene
         draws = torch.rand((B, T, n - 1), device=device, generator=mixture_generator)
         candidate = (draws < probability.unsqueeze(-1)).sum(-1)
         symbols = torch.where(component < .8, symbols, candidate)
+    if curriculum == 'recursive-left':
+        return teacher_frames(symbols, n, stage)
     states = symbols.cumsum(1).remainder_(n).add_(n)
     final = states[:, -1]
     if curriculum == 'left':
@@ -76,6 +87,11 @@ def evaluate(model, n, T, stage, curriculum, device, seed, examples=640, batch_s
              *, expected_length=None):
     """Greedy decode from symbols + q_0 (never from teacher states).
 
+    Recursive-left generates one discrete state per non-root node before
+    decoding the root. Invalid child returns abort that tree with no credit.
+    Count all emitted tokens; strict direct answers require no child calls.
+    For recursive traces, root_first_acc measures the first *root* prediction
+    instead of first_acc; recursive_strict_acc requires qT then EOS at the root.
     model(tokens) must return logits [B,L,V] or an object with .logits;
     model.context or config.n_positions/max_position_embeddings sets the
     sliding window (default 2*T+1, the full-CoT input length).
@@ -98,6 +114,8 @@ def evaluate(model, n, T, stage, curriculum, device, seed, examples=640, batch_s
     ctx = getattr(model, 'context', None) or getattr(cfg, 'n_positions', None) or getattr(cfg, 'max_position_embeddings', 2*T+1)
     gen = torch.Generator(device=device).manual_seed(seed)
     eos, cap = 2*n, 10*T+1
+    plan = frames(T, stage) if curriculum == 'recursive-left' else ()
+    children = max(0, len(plan) - 1)
     # Device counters, transferred to host once at the end.
     totals = torch.zeros(5 if expected_length is None else 7, device=device, dtype=torch.long)
     was_training = model.training
@@ -107,8 +125,28 @@ def evaluate(model, n, T, stage, curriculum, device, seed, examples=640, batch_s
             B = min(examples - start, batch_size)
             symbols = _symbols(n, T, B, device, gen, p)
             final = symbols.sum(1).remainder_(n).add_(n)
-            window = torch.cat((symbols, symbols.new_full((B, 1), n)), dim=1)
-            for j in range(cap):
+            if children:
+                # Run the same local frames as in training, but never compute
+                # teacher returns. A wrong (valid) return propagates to its parent.
+                tokens = symbols
+                for frame in plan[:-1]:
+                    pred = model(prompt(tokens, frame, n))
+                    logits = getattr(pred, 'logits', pred)
+                    answer = logits[:, -1].argmax(-1)
+                    totals[3] += len(answer)
+                    totals[4] += (answer == eos).sum()
+                    keep = ((answer >= n) & (answer < eos)).nonzero(as_tuple=True)[0]
+                    if keep.numel() == 0:
+                        break
+                    tokens = torch.cat((tokens, answer[:, None]), dim=1).index_select(0, keep)
+                    final = final.index_select(0, keep)
+                if keep.numel() == 0:
+                    continue
+                window = prompt(tokens, plan[-1], n)
+            else:
+                # Including the fully contracted recursive tree: ordinary dense decode.
+                window = torch.cat((symbols, symbols.new_full((B, 1), n)), dim=1)
+            for j in range(children, cap):
                 window = window[:, -ctx:]
                 pred = model(window)
                 logits = getattr(pred, 'logits', pred)
@@ -116,10 +154,13 @@ def evaluate(model, n, T, stage, curriculum, device, seed, examples=640, batch_s
                 del logits, pred
                 done = nxt == eos
                 pre_eos_ok = done & (window[:, -1] == final)
+                if children and j == children:
+                    # The local query token isn't a generated root answer.
+                    pre_eos_ok = torch.zeros_like(done)
                 totals[0] += pre_eos_ok.sum()
-                if j == 1:
+                if j == children + 1:
                     totals[1] += pre_eos_ok.sum()
-                if j == 0:
+                if j == children:
                     totals[2] += (nxt == final).sum()
                 totals[3] += len(nxt)
                 totals[4] += done.sum()
@@ -138,4 +179,9 @@ def evaluate(model, n, T, stage, curriculum, device, seed, examples=640, batch_s
     keys = ('paper_acc', 'strict_acc', 'first_acc', 'mean_emitted_length', 'eos_rate')
     if expected_length is not None:
         keys += ('length_rate', 'length_and_final_acc')
-    return {key: value / examples for key, value in zip(keys, totals.tolist())}
+    scores = {key: value / examples for key, value in zip(keys, totals.tolist())}
+    if children:
+        scores['root_first_acc'] = scores.pop('first_acc')
+        scores['recursive_strict_acc'] = scores['strict_acc']
+        scores['strict_acc'] = 0.0  # child calls mean this wasn't a direct answer
+    return scores
