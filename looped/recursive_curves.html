@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>C@@N@@ · Recursive left removal by training seed</title>
+<title>C@@N@@ · Recursive curricula by training seed</title>
 <style>
 :root {
  --host-bg:var(--background); --paper:light-dark(#fcfbf9,#141413); --plate:light-dark(#f4f1ea,#1c1b19);
@@ -19,17 +19,23 @@ h1,h2,h3,p,figure{margin:0}h1,h2{font-family:var(--serif);letter-spacing:-.02em}
 @media(max-width:880px){.figures{grid-template-columns:minmax(0,1fr)}.controls{gap:8px 12px}.field{gap:5px}}
 @media(max-width:550px){#seeds{grid-template-columns:repeat(5,1fr)}select{font-size:14px}.field{display:flex;justify-content:space-between;width:100%}.field select{width:66%}figure{padding:9px 8px 5px}.line{gap:6px 9px}.key{gap:5px 12px}.stage{gap:5px 10px}th,td{padding:6px 4px}input[type=range]{width:100px}#comparisonLabel{width:100%}.reading{font-size:13px}}
 #operands{display:flex;gap:3px;flex-wrap:wrap;align-items:center;margin:.5em 0 .9em;font-size:13px}#operands[hidden]{display:none}#operands span{padding:3px 5px;font-family:var(--mono);border-bottom:2px solid var(--rule);background:var(--plate)}#operands .sub{color:var(--sage);background:var(--shade);border-color:var(--sage)}#operands b{font-weight:500;margin-right:5px;color:var(--ink-soft)}
+#operands span{display:inline-flex;flex-direction:column;align-items:center;min-width:27px;line-height:1.3;gap:4px}
+#operands small{font:13px var(--mono);color:var(--ink-soft)}#operands .query{color:var(--link);border-color:var(--link)}
+.controls{display:grid;grid-template-columns:repeat(4,max-content);justify-content:space-between;gap:8px 12px}.controls .field{display:grid;gap:4px;justify-content:stretch;align-items:center}
+@media(max-width:960px){.controls{grid-template-columns:1fr 1fr}.controls .field{grid-template-columns:max-content minmax(0,1fr)}}
+@media(max-width:620px){.controls{grid-template-columns:minmax(0,1fr)}.controls .field{grid-template-columns:34% minmax(0,1fr)}.controls .field select{width:100%}}
 </style></head>
 <body><main>
 <header><div class="kicker">C@@N@@ · Uniform training · 50,000 updates</div>
-<h1>Follow the same runs as the trace disappears</h1>
-<p class="note" id="intro">Colored lines follow individual training seeds. Showing or hiding them leaves the ten-run mean unchanged. Accuracy scores the final state after generation.</p><p class="note" id="partial" hidden></p></header>
+<h1>How does accuracy change as the tree disappears?</h1>
+<p class="note" id="intro">Colored curves show individual training runs. The mean uses all ten seeds. Accuracy scores the final state after greedy generation.</p><p class="note" id="partial" hidden></p></header>
 <div class="controls">
 <label class="field"><span>Length</span><select id="t"><option value="15">T = 15</option><option selected value="25">T = 25</option></select></label>
 <label class="field"><span>Model</span><select id="model"><option value="U4">4 independent layers</option><option value="L4" selected>1 layer × 4 passes</option><option value="L10">1 layer × 10 passes</option><option value="L25">1 layer × 25 passes</option></select></label>
-<label class="field"><span>Curriculum</span><select id="curr"><option value="recursive-left">Recursive left</option><option value="left">Ordinary left</option></select></label>
+<label class="field"><span>Curriculum</span><select id="curr"></select></label>
+<label class="field" id="comparisonLabel"><span>Compare with</span><select id="ref"></select></label>
 </div>
-<div class="line"><label for="how">Seeds shown <output id="count">4/10</output></label><input type="range" id="how" min="0" max="10" value="4" aria-label="Number of individual trajectories"><button class="clear" id="none">None</button><button class="clear" id="all">All</button><label><input type="checkbox" id="showMean" checked> Show mean</label><label id="comparisonLabel"><input type="checkbox" id="compare" checked> Compare with <span id="other"></span></label></div>
+<div class="line"><label for="how">Seeds shown <output id="count">4/10</output></label><input type="range" id="how" min="0" max="10" value="4" aria-label="Number of individual trajectories"><button class="clear" id="none">None</button><button class="clear" id="all">All</button><label><input type="checkbox" id="showMean" checked> Show mean</label><label><input type="checkbox" id="positions" checked> Position IDs</label></div>
 <div id="seeds" role="group" aria-label="Toggle individual seed numbers"></div>
 <div class="key"><span id="meanKey"><i class="sample"></i>Mean of 10</span><span id="refKey"><i class="sample ref"></i><span id="refName"></span></span><span><i class="sample chance"></i>Chance</span><span><i class="sample direct"></i>Direct stage</span></div>
 <div class="figures">
@@ -38,6 +44,7 @@ h1,h2,h3,p,figure{margin:0}h1,h2{font-family:var(--serif);letter-spacing:-.02em}
 </div>
 <div class="stage"><label for="step">Inspect <output id="pointer"></output></label><input type="range" id="step" min="0" value="0" max="23" aria-label="Inspect stage endpoint"></div>
 <p id="rowDetail" class="note"></p><div id="operands" aria-label="Inputs visible at the root, in order"></div>
+<p id="compareDetail" class="note"></p>
 <figure class="loss"><div class="heading"><h3>Training cross-entropy · logarithmic scale</h3><span class="reading" id="lossRead"></span></div><svg id="loss" role="img" aria-label="Training cross-entropy by update in nats, log scale"></svg></figure>
 <p class="note" id="explain"></p>
 <details id="detail"><summary>Individual scores at the selected stage</summary><div class="scroll"><table><thead><tr><th>Seed</th><th>IID</th><th>p=.8</th><th>CE (nats)</th></tr></thead><tbody id="readings"></tbody></table></div></details>
@@ -46,17 +53,21 @@ h1,h2,h3,p,figure{margin:0}h1,h2{font-family:var(--serif);letter-spacing:-.02em}
 <p class="note">Each cell counts runs out of ten with &gt;95% correct direct answers (q<sub>T</sub>, then EOS) on 4,096 fresh examples. Joint requires the same model to clear all three thresholds. This is a separate evaluation, not the last stage marker.</p>
 <div class="scroll"><table><thead><tr><th>Mean final accuracy</th><th>IID</th><th>p=.8</th><th>p=.2</th></tr></thead><tbody id="means"></tbody></table></div>
 <details><summary>Reading the plots and the comparison</summary>
-<p><b>Recursive left.</b> Each isolated node predicts the state for its span. In the root input strip, for example, “return 8:15” stands for one generated state, not the eight raw symbols at positions 8 through 15. At evaluation the parent sees only raw symbols and the model’s re-embedded child answers. Wrong valid answers propagate, invalid child returns fail, and the root generates freely. After each stage a shortest remaining non-root span is removed, leftmost first. Its parent then sees the operands. The last stage sees all symbols without a tree.</p>
+<p><b>Reading the root.</b> Each isolated node predicts the state for its span. In the input strip, “8:15” stands for one generated state, not eight raw symbols. The lower row gives the zero-based position ID used by the model. Non-root nodes return discrete tokens. Wrong valid answers propagate, invalid returns fail, and the root generates freely. The last stage sees all symbols without a tree.</p>
+<p id="topNote"><b>Top-down · endpoint.</b> Expand non-root nodes in breadth-first order. The root replaces one returned state with its two operands at every transition. Other nodes stay binary. Symbols retain their absolute positions, returned states use their rightmost leaf, and q₀ uses ID T. No position weights are copied.</p>
+<p><b>Bottom-up · local.</b> Remove a shortest remaining non-root span, leftmost first. Its parent then receives that span’s operands. Each local position sequence starts at zero, so the query position can move. The top-down versus bottom-up comparison changes both order and position scheme.</p>
 <p><b>Ordinary left.</b> The historical controls generate the remaining prefix states in one context. They share the initial data law, architecture, ten seed IDs, optimizer settings and 50,000 updates. Both curricula end at the same direct question. Recursive training spends two update slots in the final direct stage, versus one for ordinary left. The comparison changes the targets, context and training schedule, not only attention access. FLOPs are not matched.</p>
-<p><b>Training kernels.</b> Very short frames (padded length ≤12) use an explicit version of the same scaled causal attention to avoid GPU overhead. Training switches back to standard SDPA at stage 14 (T=15) or 20 (T=25). The two paths passed value, gradient and dropout checks but can round differently and use different random masks. All evaluations use ordinary SDPA.</p>
+<p><b>Training kernels.</b> Very short frames (padded length ≤12) use an explicit version of the same scaled causal attention to avoid GPU overhead. With bottom-up removal, training switches back to standard SDPA at stage 14 (T=15) or 20 (T=25). With top-down removal, supervised child rows are grouped separately and always use the short kernel, while the root switches at stage 10. Both groups contribute to one token-mean CE. The two paths passed value, gradient and dropout checks but can round differently and use different random masks. All evaluations use ordinary SDPA.</p>
 <p><b>Measurement.</b> IID is uniform over symbols. OOD samples each symbol independently from Binomial(n−1,p). Each accuracy point uses the state before the first EOS after greedy generation, with 4,096 examples per distribution for recursive stages and 1,024 for archived ordinary stages. No teacher state is supplied. Stage dots are joined for readability; no accuracy is measured between them. Hover or drag to inspect a stage. The shaded interval belongs to the selected curriculum.</p>
-<p><b>Loss.</b> Cross-entropy averages over supervised returns and EOS. Windows end every 100 updates for recursive left, 500 for ordinary left, and at stage boundaries; the first window is one update. Both the supervision and optimizer state change at stage transitions. The graph draws the arithmetic mean on a log axis, displaying values below 10⁻⁷ (including zero) on the bottom line. Plot data round log₁₀ CE to 0.001; the raw logs retain full precision.</p>
+<p><b>Loss.</b> Cross-entropy averages over supervised returns and EOS. Windows end every 100 updates for both recursive curricula, 500 for ordinary left, and at stage boundaries; the first window is one update. Both the supervision and optimizer state change at stage transitions. The graph draws the arithmetic mean on a log axis, displaying values below 10⁻⁷ (including zero) on the bottom line. Plot data round log₁₀ CE to 0.001; the raw logs retain full precision.</p>
 </details>
 </main><script>
 'use strict';
 const data=@@DATA@@, n=@@N@@, $=id=>document.getElementById(id), feeds=['iid','p8','loss'];
 let selected=new Set([0,1,2,3]), active,control,index=0,coords={},focused=null;
-const mean=v=>v.reduce((a,b)=>a+b,0)/v.length, pct=x=>(100*x).toFixed(1)+'%', lab=x=>x==='left'?'Ordinary left':'Recursive left';
+const TOP='recursive-top-down',BOTTOM='recursive-left',LABELS={[TOP]:'Top-down · endpoint',[BOTTOM]:'Bottom-up · local',left:'Ordinary left','':'No comparison'};
+const completed=Object.keys(data).filter(k=>k.endsWith('-'+TOP)).length;
+const mean=v=>v.reduce((a,b)=>a+b,0)/v.length, pct=x=>(100*x).toFixed(1)+'%', lab=x=>LABELS[x];
 const tick=x=>x===0?'0':(x/1000)+'k', ce=x=>x===0?'0':x<.001?x.toExponential(2):x.toPrecision(3);
 function read(o){
  if(o.mean)return o;
@@ -86,19 +97,30 @@ function highlight(i){
   else if(i===null)e.parentNode.insertBefore(e,e.parentNode.querySelector('.comparison,.average'));
  });
 }
-function choose(){
+let primary=completed?TOP:BOTTOM, reference=completed?BOTTOM:'left';
+function choose(event){
  const stem=$('t').value+'-'+$('model').value+'-';
- const missing=!data[stem+'recursive-left'];
- if(missing)$('curr').value='left';else if($('curr').disabled)$('curr').value='recursive-left';
- $('curr').disabled=missing;$('comparisonLabel').style.display=missing?'none':'inline-flex';
- const c=$('curr').value, alt=c==='left'?'recursive-left':'left';
- active=read(data[stem+c]);control=data[stem+alt]?read(data[stem+alt]):null;
- $('partial').hidden=!missing && Object.keys(data).length===16;
- $('partial').textContent=missing?'This configuration has ordinary left data only for now. Recursive curves appear after all ten runs finish.':`Interim view: ${Object.keys(data).length-8}/8 recursive configurations verified. Only complete ten-run groups appear.`;
- index=active.stages.length-1;$('step').max=index;$('step').value=index;
- $('other').textContent=lab(alt).toLowerCase();$('refName').textContent=lab(alt)+' mean';
+ const options=[TOP,BOTTOM,'left'].filter(key=>data[stem+key]);
+ if(event && event.target===$('curr')){
+  if($('curr').value===reference)reference=primary;
+  primary=$('curr').value;
+ }
+ if(event && event.target===$('ref'))reference=$('ref').value;
+ const c=options.includes(primary)?primary:options[0];
+ const choices=options.filter(k=>k!==c);
+ const alt=reference===''?'':(choices.includes(reference)?reference:choices[0]||'');
+ function menu(id,keys,val){const el=$(id);el.replaceChildren(...keys.map(k=>new Option(lab(k),k)));el.value=val;}
+ menu('curr',options,c);menu('ref',[...choices,''],alt);
+ active=read(data[stem+c]);control=alt?read(data[stem+alt]):null;
+ $('positions').disabled=c==='left';
+ $('partial').hidden=completed===8||!completed;
+ $('partial').textContent=`Interim view: ${completed}/8 top-down settings complete. `+ (options.includes(TOP)?'Only full ten-seed groups are shown.':'This setting has only the historical controls so far.');
+ const previous=Number($('step').value),prevMax=Number($('step').max);
+ index=event&&['curr','ref'].includes(event.target.id)&&prevMax===active.stages.length-1?previous:active.stages.length-1;
+ $('step').max=active.stages.length-1;$('step').value=index;
+ $('refName').textContent=lab(alt)+' mean';
  const row=(name,a,format)=>`<tr><td>${lab(name)}</td>${a.map(v=>`<td>${format(v)}</td>`).join('')}</tr>`;
- const names=control?[c,alt]:[c];
+ const names=[c,...choices];
  $('table').innerHTML=names.map(k=>row(k,data[stem+k].final,x=>x+'/10')).join('');
  $('means').innerHTML=names.map(k=>row(k,data[stem+k].means,x=>x.toFixed(1)+'%')).join('');
  $('explain').textContent=`Move the cursor on a chart or use the stage slider. The labels above each chart show the full ten-seed mean at that stage. Accuracy uses ${active.evalN.toLocaleString('en-US')} greedy rollouts per law; loss is the mean over the logged training window.`;
@@ -123,7 +145,7 @@ function chart(k){
  s+=text((l+r)/2,h-5,'Training updates');
  if(!loss)s+=line(l,Y(1/n),r,Y(1/n),'chanceLine');
  for(const i of [...selected].sort((a,b)=>a-b))s+=path(active,active.traces[i][k],'entry',`data-seed="${i}" style="--col:var(--s${i})"`);
- if(control && $('compare').checked)s+=path(control,control.mean[k],'comparison');
+ if(control)s+=path(control,control.mean[k],'comparison');
  s+=path(active,active.mean[k],'average');
  if(!loss)s+=active.mean[k].map((v,j)=>`<circle class="dot" r="2.8" cx="${X(at(active,j))}" cy="${Y(v)}"/>`).join('');
  s+=line(0,u,0,b,'mark')+'<circle class="dot marked" r="4.8"/>';
@@ -140,8 +162,12 @@ function inspect(j){
  $('pointer').textContent=`stage ${j+1}/${active.stages.length}`;
  const context=returns===1?'Direct answer, no child calls or trace.':(raw===null?`${returns} prefix states remain.`:`${returns-1} child ${returns===2?'call':'calls'}. The root reads ${raw} raw symbols and ${children} returned ${children===1?'state':'states'}. Widest node: ${arity} operands.`);
  $('operands').hidden=raw===null;
- $('operands').innerHTML=raw===null?'':'<b>Root input</b>'+ops.map(([a,b])=>a===b?`<span>x${a}</span>`:`<span class="sub">return ${a}:${b}</span>`).join('')+'<span>q₀</span>';
+ const anchored=$('curr').value===TOP;
+ const tile=(caption,pos,cls='')=>`<span class="${cls}">${caption}${$('positions').checked?`<small>${pos}</small>`:''}</span>`;
+ $('operands').innerHTML=raw===null?'':`<b>Root input${$('positions').checked?'<br>Position ID':''}</b>`+ops.map(([a,b],i)=>tile(a===b?'x'+a:`${a}:${b}`,anchored?b-1:i,a===b?'':'sub')).join('')+tile('q₀',anchored?$('t').value:ops.length,'query');
  $('rowDetail').textContent=`Update ${x.toLocaleString('en-US')} · ${context}`;
+ const at=control?control.stages.findIndex(p=>p[0]===x):-1;
+ $('compareDetail').textContent=at<0?'':`At the same update: ${lab($('ref').value)} · IID ${pct(control.mean.iid[at])} · p=.8 ${pct(control.mean.p8[at])}`;
  for(const k of feeds){
   const val=active.mean[k][k==='loss'?ix:j];$(k+'Read').textContent=k==='loss'?ce(val)+' nats':pct(val);
   if(!coords[k])continue;const {X,Y}=coords[k],v=$(k).querySelector('.mark'),m=$(k).querySelector('.marked');
@@ -151,17 +177,18 @@ function inspect(j){
 }
 function redraw(){
  $('count').textContent=selected.size+'/10';$('how').value=selected.size;
- $('refKey').style.display=control && $('compare').checked?'inline-flex':'none';
+ $('refKey').style.display=control?'inline-flex':'none';
  $('meanKey').style.display=$('showMean').checked?'inline-flex':'none';
  [...$('seeds').children].forEach((b,i)=>b.setAttribute('aria-pressed',String(selected.has(i))));
  feeds.forEach(chart);highlight(focused);inspect(index);
  document.querySelectorAll('.average,.dot').forEach(e=>e.style.display=$('showMean').checked?'':'none');
 }
 function show(k){selected=new Set(Array.from({length:k},(_,i)=>i));redraw()}
-for(const id of ['t','model','curr'])$(id).onchange=choose;
+for(const id of ['t','model','curr','ref'])$(id).onchange=choose;
 $('how').oninput=e=>show(Number(e.target.value));$('all').onclick=()=>show(10);$('none').onclick=()=>show(0);
-$('compare').onchange=redraw;$('showMean').onchange=redraw;$('step').oninput=e=>inspect(Number(e.target.value));
-const initial=['25-L4','15-L4','15-L10','15-U4','15-L25','25-U4','25-L10','25-L25'].find(key=>data[key+'-recursive-left']);
+$('positions').onchange=()=>inspect(index);$('showMean').onchange=redraw;$('step').oninput=e=>inspect(Number(e.target.value));
+$('topNote').hidden=!completed;
+const initial=['25-L4','15-L4','15-L10','15-U4','15-L25','25-U4','25-L10','25-L25'].find(key=>data[key+'-'+primary]);
 if(initial){[$('t').value,$('model').value]=initial.split('-');}
 else document.title=`C${n} · Ordinary left controls by training seed`;
 seedButtons();choose();let prev=0;
