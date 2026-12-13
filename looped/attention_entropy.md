@@ -24,3 +24,9 @@ python -m looped.train --n 5 --T 25 --seed 42 --arch untied --loops 4 --curricul
 ```
 
 Stage-end accuracy scores the final state before the first EOS after full greedy generation from the symbols and q0 on 1,024 fresh uniform and p=.8 prompts per law. End-of-training evaluation uses 4,096 prompts each for uniform and iid Binomial(n−1,p), p=.2,.4,.6,.8. Report direct internalization (>95% q_T then EOS immediately) separately from final-state accuracy if they differ. No shifted inputs are used for training or checkpoint selection.
+
+## Tied-depth follow-up: λ = 0.01
+
+`bash looped/run_tied_attention_entropy.sh OUTPUT_ROOT N T` runs one counter and length on an 8-GPU worker. Use a fresh output directory for each of (3,15), (3,25), (5,15), (5,25). Each job trains seeds 42–51 at 4, 10 and 25 fixed applications of **one** shared block (120 new runs in total). Keep the original left curriculum, uniform data, dropout .1 and 50,000-update budget. Use the [fixed-depth autoregressive grid](results/seeds10-stage-eval) as the matched CE-only control for each depth.
+
+The same unthresholded penalty applies from the first update. In the formula above, l indexes an application of the shared block: compute H(mean over heads) separately on each pass, then **average the entropies over passes**, not their attention distributions. `layer_entropy` now records one entry per pass. The coefficient is 0.01 at all depths; it is not multiplied by the number of passes. There is no extra normalization, position transfer, MoE, injection or latent loss. The cluster gates check that entropy gradients accumulate through the shared weights, that the 25-pass model saves/resumes, and that all three depths emit valid archives.

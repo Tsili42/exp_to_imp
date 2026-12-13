@@ -72,6 +72,35 @@ class AttentionEntropyTests(unittest.TestCase):
         with torch.no_grad(), patch('looped.model.pooled_attention_stats', side_effect=AssertionError('inference')):
             m(ids)
 
+    def test_tied_penalty_and_gradients_match_explicit_unroll(self):
+        # Each application has its own attention distribution. Compare the
+        # mean penalty and the accumulated shared gradient to copied layers.
+        torch.manual_seed(401)
+        ids = torch.randint(7, (2, 6))
+        for depth in (4, 10, 25):
+            cfg = dict(vocab=7, context=7, width=12, heads=3, mlp=20, loops=depth, dropout=0.)
+            tied = Decoder(**cfg, tied=True).double()
+            flat = Decoder(**cfg, tied=False).double()
+            flat.wte.load_state_dict(tied.wte.state_dict())
+            flat.wpe.load_state_dict(tied.wpe.state_dict())
+            for layer in flat.blocks:
+                layer.load_state_dict(tied.blocks[0].state_dict())
+            stats, refs = [], []
+            tied(ids, attention_stats=stats)
+            flat(ids, attention_stats=refs)
+            self.assertEqual(len(stats), depth)
+            self.assertEqual(len(tied.blocks), 1)
+            torch.testing.assert_close(torch.stack(stats), torch.stack(refs))
+            penalty = torch.stack(stats)[:, 0].mean()
+            reference = sum(s[0].mean() for s in refs) / depth
+            torch.testing.assert_close(penalty, reference)
+            penalty.backward()
+            reference.backward()
+            grad = tied.blocks[0].attn.qkv.weight.grad
+            self.assertTrue(torch.isfinite(grad).all() and grad.abs().sum() > 0)
+            torch.testing.assert_close(grad, sum(b.attn.qkv.weight.grad for b in flat.blocks),
+                                       atol=1e-11, rtol=1e-9)
+
     @unittest.skipUnless(torch.cuda.is_available(), 'CUDA not available')
     def test_padded_bf16_distribution_uses_original_scale(self):
         torch.manual_seed(21)
