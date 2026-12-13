@@ -52,6 +52,9 @@ def main():
     p.add_argument('--lengths', type=int, nargs='+', required=True)
     p.add_argument('--loops', type=int, nargs='+', required=True)
     p.add_argument('--arch', choices=['tied', 'untied'], default='tied')
+    p.add_argument('--also-untied', type=int, nargs='+', choices=sorted(COST), default=[],
+                   help='Mix independent-layer controls into a tied queue, e.g. --loops 4 10 25 --also-untied 4. '
+                        'Extra runs use U instead of L in their directory names and skip specs.')
     p.add_argument('--final-sweep-only', action='store_true',
                    help='Keep the final p sweep without left-specific region probes (supports right removal).')
     p.add_argument('--seeds', required=True)
@@ -63,13 +66,19 @@ def main():
     p.add_argument('--per-gpu', type=int, default=2)
     p.add_argument('--extra', nargs=argparse.REMAINDER, default=[], help='common train.py args')
     a = p.parse_args()
+    if a.also_untied and a.arch != 'tied':
+        p.error('--also-untied requires a tied primary queue')
+    modes = [(L, a.arch) for L in a.loops] + [(L, 'untied') for L in a.also_untied]
+    if len(set(modes)) != len(modes):
+        p.error('Duplicate architecture and depth')
     skip = set()
     for s in a.skip:
         T, L, ss = s.split(':')
-        skip |= {(int(T), int(L), x) for x in seeds(ss)}
+        arch = 'untied' if L.startswith('U') else a.arch
+        skip |= {(int(T), int(L.removeprefix('U')), x, arch) for x in seeds(ss)}
     variants = json.loads(a.variants) if a.variants else {None: []}
-    jobs = [(n, T, L, s, e, v) for n in a.counters for T in a.lengths for L in a.loops for e in a.experts
-            for v in variants for s in seeds(a.seeds) if (T, L, s) not in skip]
+    jobs = [(n, T, L, s, e, v, arch) for n in a.counters for T in a.lengths for L, arch in modes for e in a.experts
+            for v in variants for s in seeds(a.seeds) if (T, L, s, arch) not in skip]
     jobs.sort(key=lambda j: (-COST[j[2]] * j[1], -j[4]))
     gpus = a.gpus or int(subprocess.check_output(['nvidia-smi', '-L']).decode().count('GPU '))
     slots = [g for g in range(gpus) for _ in range(a.per_gpu)]
@@ -85,12 +94,15 @@ def main():
         for slot in range(len(slots)):
             if slot in running or not jobs:
                 continue
-            n, T, L, s, e, v = jobs.pop(0)
-            d = a.root / ((f'C{n}-T{T}-L{L}-s{s}' if not e else f'C{n}-T{T}-L{L}-E{e}-s{s}') + (f'-V{v}' if v else ''))
+            n, T, L, s, e, v, arch = jobs.pop(0)
+            # Preserve legacy single-architecture names (including untied-only queues).
+            tag = 'U' if arch != a.arch else 'L'
+            run = f'C{n}-T{T}-{tag}{L}' + (f'-E{e}' if e else '') + f'-s{s}'
+            d = a.root / (run + (f'-V{v}' if v else ''))
             if done(d):
                 continue
             d.mkdir(parents=True, exist_ok=True)
-            cmd = [sys.executable, '-u', '-m', 'looped.train', '--n', str(n), '--T', str(T), '--arch', a.arch,
+            cmd = [sys.executable, '-u', '-m', 'looped.train', '--n', str(n), '--T', str(T), '--arch', arch,
                    '--layers-per-loop', '1', '--loops', str(L), '--train-distribution', 'uniform',
                    '--bias-sweep' if a.final_sweep_only else '--ood-diagnostics',
                    '--seed', str(s), '--out', str(d)]
