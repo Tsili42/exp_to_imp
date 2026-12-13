@@ -9,7 +9,7 @@ common=(--arch tied --loops 4 10 25 --also-untied 4 --final-sweep-only)
 if [[ "$mode" != pilot ]]; then
     T=${3:?horizon}; case "$mode:$T" in 3:15|3:25|5:15|5:25) ;; *) exit 2;; esac
     python -u -m looped.run_queue "$root/main" --counters "$mode" --lengths "$T" "${common[@]}" \
-        --seeds 42-51 --per-gpu "${4:-2}" --extra --curriculum recursive-left --stage-eval 4096 --log-every 100
+        --seeds 42-51 --per-gpu "${4:-2}" --extra --curriculum recursive-left --short-row-attention --stage-eval 4096 --log-every 100
     echo "RECURSIVE_GRID_OK C$mode T=$T"
     exit 0
 fi
@@ -19,28 +19,30 @@ fi
 beat=$!
 trap 'kill "$beat" 2>/dev/null || true' EXIT
 CUDA_VISIBLE_DEVICES=0 python -m unittest discover -s looped -p 'test_*.py'
-args=(--arch tied --loops 25 --n 3 --T 25 --seed 88 --curriculum recursive-left --steps 2000
+args=(--arch tied --loops 25 --n 3 --T 25 --seed 88 --curriculum recursive-left --short-row-attention --steps 15000
       --stage-eval 4096 --bias-sweep --out "$root/smoke" --log-every 10)
 CUDA_VISIBLE_DEVICES=0 python -u -m looped.train "${args[@]}" --stop-after 30 > "$root/before.log"
-CUDA_VISIBLE_DEVICES=0 python -u -m looped.train "${args[@]}" --resume --stop-after 83 > "$root/after.log"
+CUDA_VISIBLE_DEVICES=0 python -u -m looped.train "${args[@]}" --resume --stop-after 603 > "$root/after.log"
 python - "$root/smoke/metrics.jsonl" <<'PY'
 import json,sys,math
 rows=[json.loads(l) for l in open(sys.argv[1])]
 assert [(r['done'],r['unique_blocks'],r['unrolled_depth']) for r in rows if r['event']=='setup']==[(0,1,25),(30,1,25)]
-tr=[r for r in rows if r['event']=='train'];last=next(r for r in tr if r['step']==80)
+assert rows[0]['config']['short_row_attention'] and rows[0]['config']['attention_entropy']==0
+tr=[r for r in rows if r['event']=='train'];last=next(r for r in tr if r['step']==600)
 assert all(r['lr']==.0003 and math.isfinite(r['mean_ce']) and r['peak_gib']<32 for r in tr)
 assert last['mean_ce']<tr[0]['mean_ce']
 ev,=[r for r in rows if r['event']=='stage_eval']
 assert ev['examples_per_distribution']==4096 and ev['stage']==1
 assert all('recursive_strict_acc' in ev[k] and 0<=ev[k]['paper_acc']<=1 for k in ('id','ood'))
-assert rows[-1]['stage']==2 and rows[-1]['step']==83
+# The terminal paused event records a step, not a stage number.
+assert rows[-1]['event']=='paused' and rows[-1]['step']==tr[-1]['step']==603 and tr[-1]['stage']==2
 print('RECURSIVE_SMOKE_OK','CE',tr[0]['mean_ce'],last['mean_ce'],'lr',last['lr'],'resume',30,
       'stage_1_updates_per_sec',last['steps_per_second'],'peak_gib',tr[-1]['peak_gib'],'examples_per_law',4096,flush=True)
 PY
 # Gate 2: two simultaneous learners/GPU. Exercise every contraction, all four
 # architectures and both lengths; use small evaluation sets for this timing run.
 python -u -m looped.run_queue "$root/pilot" --counters 5 --lengths 15 25 "${common[@]}" \
-    --seeds 89-90 --per-gpu 2 --extra --curriculum recursive-left --steps 300 --log-every 4 \
+    --seeds 89-90 --per-gpu 2 --extra --curriculum recursive-left --short-row-attention --steps 300 --log-every 4 \
     --stage-eval 128 --eval-examples 256 > "$root/pilot.log" || {
         grep -E '"ok": false|"event": "queue_done"' "$root/pilot.log" || true
         for f in "$root"/pilot/*/stdout.log; do if grep -q Traceback "$f"; then tail -20 "$f"; break; fi; done
@@ -61,7 +63,7 @@ for (name,sha,k),ch in parts.items():
     got.add((T,code,cfg['seed']))
     assert name==f'C5-T{T}-{code}-s{cfg["seed"]}'
     assert rows[0]['unrolled_depth']==L and rows[0]['unique_blocks']==(L if arch=='untied' else 1)
-    assert cfg['attention_entropy']==0 and cfg['curriculum']=='recursive-left' and cfg['train_distribution']=='uniform'
+    assert cfg['short_row_attention'] and cfg['attention_entropy']==0 and cfg['curriculum']=='recursive-left' and cfg['train_distribution']=='uniform'
     stages=[r for r in rows if r['event']=='stage']; ev=[r for r in rows if r['event']=='stage_eval']
     assert [r['explicit_states'] for r in stages]==list(range(T-1,0,-1))
     assert stages[-1]['frames']==[dict(start=0,stop=T,args=list(range(T)))]

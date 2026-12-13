@@ -28,12 +28,33 @@ def pooled_attention_stats(q, k, scale):
         return torch.stack((entropy.mean(0), diagonal.mean(0)))
 
 
+def short_causal_attention(q, k, v, scale, dropout_p):
+    """Explicit SDPA on short training rows [batch, heads, time, head_dim].
+
+    A recursive batch contains thousands of 4–12-token rows. Here the fused
+    CUDA kernel spends most of its time on empty tiles. Accumulate both
+    dot products and softmax in FP32 for bf16/fp16 inputs. No row packing,
+    inter-frame interactions, extra weights, head pooling or mask changes.
+    """
+    with torch.autocast(device_type=q.device.type, enabled=False):
+        dtype = q.dtype
+        if dtype in (torch.bfloat16, torch.float16):
+            q, k, v = q.float(), k.float(), v.float()
+        t = q.size(-2)
+        future = torch.ones(t, t, device=q.device, dtype=torch.bool).triu_(1)
+        scores = (q.unsqueeze(-2) * k.unsqueeze(-3)).sum(-1) * scale
+        probs = scores.masked_fill(future, float('-inf')).softmax(-1)
+        weights = F.dropout(probs, p=dropout_p, training=True)
+        return (weights.unsqueeze(-1) * v.unsqueeze(-3)).sum(-2).to(dtype)
+
+
 class CausalSelfAttention(nn.Module):
     def __init__(self, width, heads, dropout):
         super().__init__()
         self.heads = heads
         self.head_dim = width // heads
         self.scale = self.head_dim ** -0.5
+        self.short_rows = False  # opt-in training kernel only; never used in eval
         self.dropout = dropout
         self.qkv = nn.Linear(width, 3 * width)
         self.out_proj = nn.Linear(width, width)
@@ -42,6 +63,10 @@ class CausalSelfAttention(nn.Module):
     def forward(self, x, attention_stats=None):
         b, t, w = x.shape
         qkv = self.qkv(x).reshape(b, t, 3, self.heads, self.head_dim)
+        if self.short_rows and self.training and t <= 12 and self.head_dim == 4 and attention_stats is None:
+            q, k, v = (part.transpose(1, 2) for part in qkv.unbind(2))
+            y = short_causal_attention(q, k, v, self.scale, self.dropout)
+            return self.resid_drop(self.out_proj(y.transpose(1, 2).reshape(b, t, w)))
         # Align tiny CUDA heads for fused SDPA. Padding only the activations
         # preserves the projected subspace; use the *unpadded* softmax scale.
         if qkv.is_cuda and self.head_dim % 8:

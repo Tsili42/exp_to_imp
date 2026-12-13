@@ -68,6 +68,8 @@ def main(a):
     if a.loop_schedule == 'progressive' and (a.arch, a.curriculum, a.layers_per_loop) != ('tied', 'left', 1):
         raise ValueError('progressive schedule is defined for one tied block and left removal')
     recursive = a.curriculum == 'recursive-left'
+    if a.short_row_attention and not recursive:
+        raise ValueError('--short-row-attention is reserved for recursive-left')
     if recursive and (a.experts or a.attention_entropy or a.nextlat_h or a.nextlat_kl):
         raise ValueError('recursive-left uses isolated padded frames; MoE, attention entropy and NextLat require flat traces')
     ends = curriculum_ends(a.steps, a.T, a.curriculum)
@@ -94,6 +96,9 @@ def main(a):
     model = Decoder(2*a.n+1,context,a.width,a.heads,a.mlp,a.loops,a.arch == 'tied',a.dropout,
                     layers_per_loop=a.layers_per_loop,input_injection=a.input_injection,experts=a.experts,
                     loop_norm=a.loop_norm).to(device)
+    if a.short_row_attention:
+        for block in model.blocks:
+            block.attn.short_rows = True
     nextlat = a.nextlat_h > 0 or a.nextlat_kl > 0
     if nextlat:
         # Registered as a submodule so it is optimised, checkpointed and reset with everything else.
@@ -152,6 +157,7 @@ def main(a):
         os.replace(tmp,ckpt)
     if a.resume:
         s = torch.load(ckpt, map_location='cpu', weights_only=True)
+        s['cfg'].setdefault('short_row_attention', False)
         s['cfg'].setdefault('attention_entropy', 0.)
         s['cfg'].setdefault('position_transfer','none')
         s['cfg'].setdefault('bias_sweep',False)
@@ -306,6 +312,8 @@ def parse():
     p.add_argument('--train-distribution', choices=['uniform','broad'],default='uniform')
     p.add_argument('--ood-diagnostics',action='store_true',help='Measure fixed-distance, regional shifts and final bias sweep for left removal.')
     p.add_argument('--bias-sweep', action='store_true', help='Final evaluation at p=.2,.4,.6 as well as uniform and .8.')
+    p.add_argument('--short-row-attention', action='store_true',
+                   help='Compute causal attention explicitly for recursive training rows of length <=12 with d_head=4. No effect on evaluation.')
     p.add_argument('--attention-entropy', type=float, default=0., metavar='LAMBDA',
                    help='Add LAMBDA times entropy (nats) of mean pre-dropout attention across heads, diagonal included.')
     p.add_argument('--position-transfer', choices=['none','retained'], default='none',
