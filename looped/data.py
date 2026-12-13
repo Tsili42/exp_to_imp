@@ -97,9 +97,11 @@ def evaluate(model, n, T, stage, curriculum, device, seed, examples=640, batch_s
     sliding window (default 2*T+1, the full-CoT input length).
 
     paper_acc: final token immediately before *first* EOS matches q_T.
-    As in upstream model_utils.evaluate_model, immediate EOS can score if
-    q_0==q_T; no EOS within 10*T+1 new tokens always scores zero.
-    first_acc: first new token matches q_T. strict_acc: q_T then EOS.
+    Only in dense decoding (including the fully contracted tree) can immediate
+    EOS score if q_0==q_T, as in upstream model_utils.evaluate_model. With child
+    calls, a premature EOS counts toward length and eos_rate, not accuracy.
+    No EOS within 10*T+1 new tokens always scores zero.
+    first_acc: first new token matches q_T (dense). strict_acc: q_T then EOS.
     mean_emitted_length counts new tokens including first EOS, or the cap
     if no EOS. eos_rate is the fraction emitting EOS before/at the cap.
     If expected_length is given, also report the fraction stopping at that
