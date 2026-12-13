@@ -61,6 +61,16 @@ Before the direct stage, top-down training runs the binary child rows and the lo
 
 When using `looped.run_queue`, pass `--final-sweep-only` and `--extra --curriculum recursive-top-down ...`. Use a **different output root per curriculum and position mode**: the queue skips completed directories and its default names do not encode either setting. The historical `run_recursive_left.sh` remains bottom-up only.
 
+For the top-down endpoint study, run the preflight and then one queue per counter and length on separate workers, from the repository root:
+
+```sh
+bash looped/run_recursive_grid.sh recursive-top-down endpoint /tmp/top-down-pilot pilot
+# Example production worker; repeat for (3,15), (5,15) and (5,25) with separate roots.
+bash looped/run_recursive_grid.sh recursive-top-down endpoint /tmp/top-down-c3t25 3 25 2
+```
+
+Each worker runs 10 seeds (42–51) for U4 (four independent layers) and L4, L10 and L25 (one repeated block, fixed from the first update). All use 50,000 updates on 128 uniform trees per batch, ordinary CE, the short-row kernel, CE logging every 100 updates, 4,096 greedy examples per stage per law, and a separate final bias sweep. The previous `recursive-left` results used **local** positions, so this comparison changes both contraction order and positional alignment.
+
 ### Inductive internalization (T=25)
 
 `--curriculum inductive` implements the paper's unpadded **linear composition** curriculum (Appendix E): at stride `k` the targets after the input and q0 are `q_k, q_2k, ..., q_(floor(T/k)*k), EOS`. Do not append q_T unless k divides T. Stage 1 supervises the full trace; stage 2 at T=25 ends at q24; stage 25 supervises only q25 then EOS. Four tied passes are active throughout. All other settings and evaluation seeds match the left-removal pilot.
