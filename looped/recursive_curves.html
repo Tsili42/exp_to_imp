@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>C@@N@@ · Recursive left removal by training seed</title>
+<style>
+:root {
+ --host-bg:var(--background); --paper:light-dark(#fcfbf9,#141413); --plate:light-dark(#f4f1ea,#1c1b19);
+ --ink:light-dark(#1a1917,#e8e5de); --ink-soft:light-dark(#4e4a44,#bcb7ae); --rule:light-dark(#dcd8d0,#3c3a36);
+ --link:light-dark(#1f4e79,#8fb8de); --sage:light-dark(#226342,#7fcea1); --terra:light-dark(#a63a2a,#f29e8c);
+ --shade:light-dark(#dde9e2,#24392d); --cursor:light-dark(#94560b,#ffbc6e);
+ --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; --serif:'Iowan Old Style',Georgia,serif;
+ --s0:light-dark(#036b80,#50c2d1);--s1:light-dark(#ad4926,#f69b78);--s2:light-dark(#6f499d,#bd9cec);
+ --s3:light-dark(#337634,#8ccf74);--s4:light-dark(#ae3360,#f08ab2);--s5:light-dark(#7f5e02,#ecc565);
+ --s6:light-dark(#375cb9,#86a6ff);--s7:light-dark(#856246,#d4b28d);--s8:light-dark(#007660,#49c5a3);--s9:light-dark(#705475,#d0a1da);
+}
+*{box-sizing:border-box}body{background:var(--paper);color:var(--ink);margin:0;padding:clamp(24px,4vw,48px);font:400 max(13px,var(--font-size,15px))/1.48 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-variant-numeric:tabular-nums}main{max-width:1060px;margin:auto}
+h1,h2,h3,p,figure{margin:0}h1,h2{font-family:var(--serif);letter-spacing:-.02em}h1{font-size:clamp(25px,3.4vw,34px);line-height:1.13;margin:.19em 0 .38em}h2{font-size:21px;margin:1.1em 0 .4em}h3{font-weight:600;font-size:1em}p{max-width:82ch;margin:.45em 0}small,.note,.key,.caption{font-size:max(13px,.9em);color:var(--ink-soft)}.kicker{font:13px var(--mono);color:var(--ink-soft)}.controls,.line,.key,.heading{display:flex;gap:8px 15px;align-items:center;flex-wrap:wrap}.controls{border:solid var(--rule);border-width:1px 0;padding:12px 0;margin:13px 0 10px}.field{display:flex;gap:6px;align-items:center;font-weight:600}.field span{font-size:13px}.line{margin:8px 0}.line label{display:inline-flex;gap:6px;align-items:center}.heading{justify-content:space-between;gap:4px}output{color:var(--link);font-weight:600}select,button,input{font:inherit;color:inherit;accent-color:var(--link);cursor:pointer}select,button{min-height:33px;background:var(--paper);border:1px solid var(--rule);border-radius:4px;padding:4px 9px}select{font-weight:500;min-width:0}button:hover,select:hover{border-color:var(--ink-soft)}button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visible{outline:2px solid var(--link);outline-offset:3px}input[type=range]{min-width:60px;width:130px;margin:0 3px}input[type=checkbox]{width:16px;height:16px;margin:0}
+#seeds{display:grid;grid-template-columns:repeat(10,minmax(0,1fr));gap:5px;margin:10px 0 12px}#seeds button{color:var(--ink-soft);padding:4px 0;font:13px var(--mono);font-weight:500}#seeds button[aria-pressed=true]{background:var(--plate);color:var(--col);box-shadow:inset 0 -3px 0 var(--col);font-weight:bold}#seeds button:hover{border-color:var(--col)}.key{gap:6px 16px;margin:8px 0 12px}.key span{display:inline-flex;align-items:center;gap:7px}.sample{display:inline-block;width:27px;border-top:3px solid var(--ink)}.sample.ref{border-top:2.3px dashed var(--link)}.sample.chance{border-top:2px dotted var(--ink-soft)}.sample.direct{border:0;background:var(--shade);height:14px}
+.figures{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px}figure{min-width:0;background:var(--plate);padding:10px 12px 7px}figure svg{display:block;width:100%;touch-action:pan-y;overflow:visible;cursor:crosshair}.loss{margin-top:10px}.reading{font:600 14px var(--mono)}svg text{font:13px -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;fill:var(--ink-soft)}.axis{stroke:var(--rule);stroke-width:1}.chanceLine{stroke:var(--ink-soft);stroke-width:1.2;stroke-dasharray:2 4}.mark{stroke:var(--cursor);stroke-width:1.35;stroke-dasharray:3 3}.entry{fill:none;stroke:var(--col);stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round}.comparison{fill:none;stroke:var(--link);stroke-width:2.2;stroke-dasharray:6 4}.average{fill:none;stroke:var(--ink);stroke-width:3.2;stroke-linejoin:round;stroke-linecap:round}.band{fill:var(--shade)}.dot{stroke:var(--plate);stroke-width:1;fill:var(--ink)}.dot.marked{stroke:var(--cursor);stroke-width:2.5}.stage{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:7px 18px;align-items:center;margin:12px 0 4px}.stage input{width:calc(100% - 6px)}.stage output{font-weight:600;white-space:nowrap}.scroll{overflow:auto}table{width:100%;font-size:max(13px,.94em);border-collapse:collapse;border-block:1.5px solid var(--ink);margin:7px 0}th,td{padding:7px 6px;text-align:right;border-bottom:1px solid var(--rule);white-space:nowrap}th{font-weight:600;border-bottom:1px solid var(--ink)}th:first-child,td:first-child{text-align:left}tr:last-child td{border:0}summary{color:var(--link);cursor:pointer;margin:12px 0 6px}details{font-size:max(13px,.93em)}.clear{background:none;border:none;color:var(--link);font-size:13px;text-decoration:underline;text-underline-offset:3px;padding-inline:3px}.seedNo{color:var(--col);font-weight:600}.strong{font-weight:600}#rowDetail{min-height:1.5em}a{color:var(--link)}
+@media(max-width:880px){.figures{grid-template-columns:minmax(0,1fr)}.controls{gap:8px 12px}.field{gap:5px}}
+@media(max-width:550px){#seeds{grid-template-columns:repeat(5,1fr)}select{font-size:14px}.field{display:flex;justify-content:space-between;width:100%}.field select{width:66%}figure{padding:9px 8px 5px}.line{gap:6px 9px}.key{gap:5px 12px}.stage{gap:5px 10px}th,td{padding:6px 4px}input[type=range]{width:100px}#comparisonLabel{width:100%}.reading{font-size:13px}}
+#operands{display:flex;gap:3px;flex-wrap:wrap;align-items:center;margin:.5em 0 .9em;font-size:13px}#operands[hidden]{display:none}#operands span{padding:3px 5px;font-family:var(--mono);border-bottom:2px solid var(--rule);background:var(--plate)}#operands .sub{color:var(--sage);background:var(--shade);border-color:var(--sage)}#operands b{font-weight:500;margin-right:5px;color:var(--ink-soft)}
+</style></head>
+<body><main>
+<header><div class="kicker">C@@N@@ · Uniform training · 50,000 updates</div>
+<h1>Follow the same runs as the trace disappears</h1>
+<p class="note" id="intro">Colored lines follow individual training seeds. Showing or hiding them leaves the ten-run mean unchanged. Accuracy scores the final state after generation.</p><p class="note" id="partial" hidden></p></header>
+<div class="controls">
+<label class="field"><span>Length</span><select id="t"><option value="15">T = 15</option><option selected value="25">T = 25</option></select></label>
+<label class="field"><span>Model</span><select id="model"><option value="U4">4 independent layers</option><option value="L4" selected>1 layer × 4 passes</option><option value="L10">1 layer × 10 passes</option><option value="L25">1 layer × 25 passes</option></select></label>
+<label class="field"><span>Curriculum</span><select id="curr"><option value="recursive-left">Recursive left</option><option value="left">Ordinary left</option></select></label>
+</div>
+<div class="line"><label for="how">Seeds shown <output id="count">4/10</output></label><input type="range" id="how" min="0" max="10" value="4" aria-label="Number of individual trajectories"><button class="clear" id="none">None</button><button class="clear" id="all">All</button><label><input type="checkbox" id="showMean" checked> Show mean</label><label id="comparisonLabel"><input type="checkbox" id="compare" checked> Compare with <span id="other"></span></label></div>
+<div id="seeds" role="group" aria-label="Toggle individual seed numbers"></div>
+<div class="key"><span id="meanKey"><i class="sample"></i>Mean of 10</span><span id="refKey"><i class="sample ref"></i><span id="refName"></span></span><span><i class="sample chance"></i>Chance</span><span><i class="sample direct"></i>Direct stage</span></div>
+<div class="figures">
+<figure><div class="heading"><h3>IID · final-state accuracy</h3><span class="reading" id="iidRead"></span></div><svg id="iid" role="img" aria-label="Final autoregressive accuracy on uniform symbols by update"></svg></figure>
+<figure><div class="heading"><h3>OOD · p = .8 accuracy</h3><span class="reading" id="p8Read"></span></div><svg id="p8" role="img" aria-label="Final autoregressive accuracy on shifted symbols by update"></svg></figure>
+</div>
+<div class="stage"><label for="step">Inspect <output id="pointer"></output></label><input type="range" id="step" min="0" value="0" max="23" aria-label="Inspect stage endpoint"></div>
+<p id="rowDetail" class="note"></p><div id="operands" aria-label="Inputs visible at the root, in order"></div>
+<figure class="loss"><div class="heading"><h3>Training cross-entropy · logarithmic scale</h3><span class="reading" id="lossRead"></span></div><svg id="loss" role="img" aria-label="Training cross-entropy by update in nats, log scale"></svg></figure>
+<p class="note" id="explain"></p>
+<details id="detail"><summary>Individual scores at the selected stage</summary><div class="scroll"><table><thead><tr><th>Seed</th><th>IID</th><th>p=.8</th><th>CE (nats)</th></tr></thead><tbody id="readings"></tbody></table></div></details>
+<h2>How often did the model internalize?</h2>
+<div class="scroll"><table><thead><tr><th>Curriculum</th><th>IID</th><th>p=.8</th><th>p=.2</th><th>Joint</th></tr></thead><tbody id="table"></tbody></table></div>
+<p class="note">Each cell counts runs out of ten with &gt;95% correct direct answers (q<sub>T</sub>, then EOS) on 4,096 fresh examples. Joint requires the same model to clear all three thresholds. This is a separate evaluation, not the last stage marker.</p>
+<div class="scroll"><table><thead><tr><th>Mean final accuracy</th><th>IID</th><th>p=.8</th><th>p=.2</th></tr></thead><tbody id="means"></tbody></table></div>
+<details><summary>Reading the plots and the comparison</summary>
+<p><b>Recursive left.</b> Each isolated node predicts the state for its span. In the root input strip, for example, “return 8:15” stands for one generated state, not the eight raw symbols at positions 8 through 15. At evaluation the parent sees only raw symbols and the model’s re-embedded child answers. Wrong valid answers propagate, invalid child returns fail, and the root generates freely. After each stage a shortest remaining non-root span is removed, leftmost first. Its parent then sees the operands. The last stage sees all symbols without a tree.</p>
+<p><b>Ordinary left.</b> The historical controls generate the remaining prefix states in one context. They share the initial data law, architecture, ten seed IDs, optimizer settings and 50,000 updates. Both curricula end at the same direct question. Recursive training spends two update slots in the final direct stage, versus one for ordinary left. The comparison changes the targets, context and training schedule, not only attention access. FLOPs are not matched.</p>
+<p><b>Training kernels.</b> Very short frames (padded length ≤12) use an explicit version of the same scaled causal attention to avoid GPU overhead. Training switches back to standard SDPA at stage 14 (T=15) or 20 (T=25). The two paths passed value, gradient and dropout checks but can round differently and use different random masks. All evaluations use ordinary SDPA.</p>
+<p><b>Measurement.</b> IID is uniform over symbols. OOD samples each symbol independently from Binomial(n−1,p). Each accuracy point uses the state before the first EOS after greedy generation, with 4,096 examples per distribution for recursive stages and 1,024 for archived ordinary stages. No teacher state is supplied. Stage dots are joined for readability; no accuracy is measured between them. Hover or drag to inspect a stage. The shaded interval belongs to the selected curriculum.</p>
+<p><b>Loss.</b> Cross-entropy averages over supervised returns and EOS. Windows end every 100 updates for recursive left, 500 for ordinary left, and at stage boundaries; the first window is one update. Both the supervision and optimizer state change at stage transitions. The graph draws the arithmetic mean on a log axis, displaying values below 10⁻⁷ (including zero) on the bottom line. Plot data round log₁₀ CE to 0.001; the raw logs retain full precision.</p>
+</details>
+</main><script>
+'use strict';
+const data=@@DATA@@, n=@@N@@, $=id=>document.getElementById(id), feeds=['iid','p8','loss'];
+let selected=new Set([0,1,2,3]), active,control,index=0,coords={},focused=null;
+const mean=v=>v.reduce((a,b)=>a+b,0)/v.length, pct=x=>(100*x).toFixed(1)+'%', lab=x=>x==='left'?'Ordinary left':'Recursive left';
+const tick=x=>x===0?'0':(x/1000)+'k', ce=x=>x===0?'0':x<.001?x.toExponential(2):x.toPrecision(3);
+function read(o){
+ if(o.mean)return o;
+ for(const r of o.traces){
+  const bytes=Uint8Array.from(atob(r.loss),c=>c.charCodeAt(0)), a=new DataView(bytes.buffer);
+  r.loss=o.steps.map((_,i)=>{const z=a.getInt16(2*i,true);return z===-32768?0:10**(z/1000)});
+  for(const k of ['iid','p8'])r[k]=r[k].map(y=>y/o.evalN);
+ }
+ o.mean={};for(const k of feeds)o.mean[k]=o.traces[0][k].map((_,j)=>mean(o.traces.map(r=>r[k][j])));
+ return o;
+}
+function seedButtons(){
+ $('seeds').innerHTML='';
+ for(let i=0;i<10;i++){
+  let b=document.createElement('button');b.textContent=42+i;b.style.setProperty('--col',`var(--s${i})`);b.setAttribute('aria-label',`Toggle seed ${42+i}`);
+  b.onclick=()=>{selected.has(i)?selected.delete(i):selected.add(i);redraw()};
+  b.onmouseenter=()=>highlight(i);b.onmouseleave=()=>highlight(null);b.onfocus=()=>highlight(i);b.onblur=()=>highlight(null);
+  $('seeds').appendChild(b);
+ }
+}
+function highlight(i){
+ focused=i;
+ document.querySelectorAll('.entry').forEach(e=>{
+  const match=Number(e.dataset.seed)===i;e.style.opacity=(i===null||!selected.has(i)||match)?1:.23;
+  e.style.strokeWidth=match?'3px':'';
+  if(match)e.parentNode.appendChild(e);
+  else if(i===null)e.parentNode.insertBefore(e,e.parentNode.querySelector('.comparison,.average'));
+ });
+}
+function choose(){
+ const stem=$('t').value+'-'+$('model').value+'-';
+ const missing=!data[stem+'recursive-left'];
+ if(missing)$('curr').value='left';else if($('curr').disabled)$('curr').value='recursive-left';
+ $('curr').disabled=missing;$('comparisonLabel').style.display=missing?'none':'inline-flex';
+ const c=$('curr').value, alt=c==='left'?'recursive-left':'left';
+ active=read(data[stem+c]);control=data[stem+alt]?read(data[stem+alt]):null;
+ $('partial').hidden=!missing && Object.keys(data).length===16;
+ $('partial').textContent=missing?'This configuration has ordinary left data only for now. Recursive curves appear after all ten runs finish.':`Interim view: ${Object.keys(data).length-8}/8 recursive configurations verified. Only complete ten-run groups appear.`;
+ index=active.stages.length-1;$('step').max=index;$('step').value=index;
+ $('other').textContent=lab(alt).toLowerCase();$('refName').textContent=lab(alt)+' mean';
+ const row=(name,a,format)=>`<tr><td>${lab(name)}</td>${a.map(v=>`<td>${format(v)}</td>`).join('')}</tr>`;
+ const names=control?[c,alt]:[c];
+ $('table').innerHTML=names.map(k=>row(k,data[stem+k].final,x=>x+'/10')).join('');
+ $('means').innerHTML=names.map(k=>row(k,data[stem+k].means,x=>x.toFixed(1)+'%')).join('');
+ $('explain').textContent=`Move the cursor on a chart or use the stage slider. The labels above each chart show the full ten-seed mean at that stage. Accuracy uses ${active.evalN.toLocaleString('en-US')} greedy rollouts per law; loss is the mean over the logged training window.`;
+ redraw();
+}
+function chart(k){
+ const svg=$(k),w=svg.getBoundingClientRect().width;if(w<80)return;
+ const loss=k==='loss',h=loss?240:244, l=loss?52:47,r=w-18,u=14,b=h-48;
+ const X=v=>l+(r-l)*v/50000;const at=(o,j)=>loss?o.steps[j]:o.stages[j][0];
+ const Y=v=>loss?u+(b-u)*(1-Math.max(-7,Math.min(1,Math.log10(Math.max(v,1e-7)))))/8:u+(b-u)*(1-v);
+ const line=(x,y,a,z,c)=>`<line x1="${x}" y1="${y}" x2="${a}" y2="${z}" class="${c}"/>`;
+ const text=(x,y,s,align='middle')=>`<text x="${x}" y="${y}" text-anchor="${align}">${s}</text>`;
+ const path=(o,v,c,attr='')=>`<path class="${c}" ${attr} d="${v.map((p,j)=>(j?'L':'M')+X(at(o,j)).toFixed(2)+','+Y(p).toFixed(2)).join('')}"/>`;
+ const start=X(active.stages[active.stages.length-2][0]);
+ let s=`<rect x="${start}" y="${u}" width="${r-start}" height="${b-u}" class="band"/>`;
+ for(const v of (loss?[1e-7,1e-5,1e-3,.1,10]:[0,.25,.5,.75,1])){
+  const labels={'1e-7':'10⁻⁷','0.00001':'10⁻⁵','0.001':'10⁻³','0.1':'10⁻¹','10':'10'};
+  s+=line(l,Y(v),r,Y(v),'axis')+text(l-6,Y(v)+4,loss?labels[v]:Math.round(100*v)+'%','end');
+ }
+ const xs=[0,10000,20000,30000,40000,50000];
+ for(const x of xs)s+=text(X(x),b+19,tick(x));
+ s+=text((l+r)/2,h-5,'Training updates');
+ if(!loss)s+=line(l,Y(1/n),r,Y(1/n),'chanceLine');
+ for(const i of [...selected].sort((a,b)=>a-b))s+=path(active,active.traces[i][k],'entry',`data-seed="${i}" style="--col:var(--s${i})"`);
+ if(control && $('compare').checked)s+=path(control,control.mean[k],'comparison');
+ s+=path(active,active.mean[k],'average');
+ if(!loss)s+=active.mean[k].map((v,j)=>`<circle class="dot" r="2.8" cx="${X(at(active,j))}" cy="${Y(v)}"/>`).join('');
+ s+=line(0,u,0,b,'mark')+'<circle class="dot marked" r="4.8"/>';
+ svg.setAttribute('viewBox',`0 0 ${w} ${h}`);svg.style.height=h+'px';svg.innerHTML=s;
+ coords[k]={X,Y,l,r};
+ svg.onpointermove=svg.onpointerdown=e=>{
+  const x=e.clientX-svg.getBoundingClientRect().left;let nearest=0;
+  active.stages.forEach((z,j)=>{if(Math.abs(x-X(z[0]))<Math.abs(x-X(active.stages[nearest][0])))nearest=j});
+  if(index!==nearest)inspect(nearest);
+ };
+}
+function inspect(j){
+ index=j;$('step').value=j;const [x,returns,raw,children,arity,ops]=active.stages[j],ix=active.steps.indexOf(x);
+ $('pointer').textContent=`stage ${j+1}/${active.stages.length}`;
+ const context=returns===1?'Direct answer, no child calls or trace.':(raw===null?`${returns} prefix states remain.`:`${returns-1} child ${returns===2?'call':'calls'}. The root reads ${raw} raw symbols and ${children} returned ${children===1?'state':'states'}. Widest node: ${arity} operands.`);
+ $('operands').hidden=raw===null;
+ $('operands').innerHTML=raw===null?'':'<b>Root input</b>'+ops.map(([a,b])=>a===b?`<span>x${a}</span>`:`<span class="sub">return ${a}:${b}</span>`).join('')+'<span>q₀</span>';
+ $('rowDetail').textContent=`Update ${x.toLocaleString('en-US')} · ${context}`;
+ for(const k of feeds){
+  const val=active.mean[k][k==='loss'?ix:j];$(k+'Read').textContent=k==='loss'?ce(val)+' nats':pct(val);
+  if(!coords[k])continue;const {X,Y}=coords[k],v=$(k).querySelector('.mark'),m=$(k).querySelector('.marked');
+  v.setAttribute('x1',X(x));v.setAttribute('x2',X(x));m.setAttribute('cx',X(x));m.setAttribute('cy',Y(val));
+ }
+ $('readings').innerHTML=active.traces.map((a,i)=>selected.has(i)?`<tr><td class="seedNo" style="--col:var(--s${i})">${a.seed}</td><td>${pct(a.iid[j])}</td><td>${pct(a.p8[j])}</td><td>${ce(a.loss[ix])}</td></tr>`:'').join('')+`<tr class="strong"><td>All 10</td><td>${pct(active.mean.iid[j])}</td><td>${pct(active.mean.p8[j])}</td><td>${ce(active.mean.loss[ix])}</td></tr>`;
+}
+function redraw(){
+ $('count').textContent=selected.size+'/10';$('how').value=selected.size;
+ $('refKey').style.display=control && $('compare').checked?'inline-flex':'none';
+ $('meanKey').style.display=$('showMean').checked?'inline-flex':'none';
+ [...$('seeds').children].forEach((b,i)=>b.setAttribute('aria-pressed',String(selected.has(i))));
+ feeds.forEach(chart);highlight(focused);inspect(index);
+ document.querySelectorAll('.average,.dot').forEach(e=>e.style.display=$('showMean').checked?'':'none');
+}
+function show(k){selected=new Set(Array.from({length:k},(_,i)=>i));redraw()}
+for(const id of ['t','model','curr'])$(id).onchange=choose;
+$('how').oninput=e=>show(Number(e.target.value));$('all').onclick=()=>show(10);$('none').onclick=()=>show(0);
+$('compare').onchange=redraw;$('showMean').onchange=redraw;$('step').oninput=e=>inspect(Number(e.target.value));
+const initial=['25-L4','15-L4','15-L10','15-U4','15-L25','25-U4','25-L10','25-L25'].find(key=>data[key+'-recursive-left']);
+if(initial){[$('t').value,$('model').value]=initial.split('-');}
+else document.title=`C${n} · Ordinary left controls by training seed`;
+seedButtons();choose();let prev=0;
+new ResizeObserver(items=>{const w=items[0].contentRect.width;if(w!==prev){prev=w;redraw()}}).observe(document.querySelector('main'));
+</script></body></html>
