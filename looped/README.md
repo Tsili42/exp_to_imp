@@ -36,6 +36,31 @@ python -m looped.train --n 3 --T 25 --arch tied --loops 4 --curriculum recursive
 - Use `--final-sweep-only` if passing this flag through `run_queue.py --extra`, since the default queue requests left-prefix diagnostics. Position transfer, progressive depth, left-prefix diagnostics, attention-entropy regularization, NextLat and MoE are not supported for these local frames.
 - The 160-run study uses `bash looped/run_recursive_left.sh FRESH_ROOT pilot` followed by `bash looped/run_recursive_left.sh FRESH_ROOT N T` on one worker for each counter N and horizon T. The four arms are U4 (four independent blocks) and L4, L10, L25 (one repeated block). Train 128 fresh uniform trees per update for 50,000 updates; log CE every 100 updates and at stage ends. Score 4,096 examples per law for both stage and final evaluation. No entropy penalty. `--short-row-attention` is a training-only kernel choice for local rows of length ≤12 and head dimension 4. It evaluates the same causal scaled dot products, row softmax, independent attention dropout and value sums explicitly with FP32 accumulation. It avoids the cost of fused CUDA tiles for thousands of very short rows. As with different SDPA kernels, rounding and the realized dropout masks need not be bit-identical. The 15/25-symbol direct stages and **all** generation use the original SDPA implementation.
 
+### Recursive CoT, top-down removal
+
+Use `--curriculum recursive-top-down` for either `--arch tied` or `--arch untied`. For example:
+
+```sh
+python -m looped.train --n 3 --T 25 --arch tied --loops 4 --curriculum recursive-top-down \
+    --stage-eval 4096 --bias-sweep --seed 42 --out ./runs/c3-t25-top-down-s42
+```
+
+**Remove top-down, evaluate bottom-up.** Use the same floor-midpoint tree, state vocabulary, left-to-right argument order, isolated calls, token-mean CE, stage budgets, optimizer resets and greedy evaluation as `recursive-left`. Change which node disappears: visit non-root internal nodes in breadth-first order, left to right at each depth (including unequal spans). Removing one replaces its return in the root with its two operands. Every surviving non-root remains binary and supervised. The root remains supervised on the final state and EOS. At stage `k` there are `T-k` supervised returns including the root, and the root reads exactly `k+1` operands. The last stage `T-1` is the ordinary unassisted dense task. Only discrete IDs cross contexts: correct child returns in training, generated returns at evaluation.
+
+At `T=8` let `a,b,c,d` be the four pair returns and `e,g` the two half returns. The root reads `[e,g] → [a,b,g] → [a,b,c,d] → [x1,x2,b,c,d] → … → [x1,…,x8]`. At `T=25` the final changes are (one-based inclusive span labels; q0 omitted):
+
+| Stage | Still supervised before the root | Root operands | Count |
+|---:|---|---|---:|
+| 22 | 22:23, 24:25 | x1…x21, return 22:23, return 24:25 | 23 |
+| 23 | 24:25 | x1…x23, return 24:25 | 24 |
+| 24 | none | x1…x25 | 25 |
+
+**Positions are a separate choice.** `--recursive-positions endpoint` (top-down default) keeps raw symbol `x_j` at zero-based ID `j-1` and any returned operand at the ID of its rightmost leaf. All q0 queries use ID `T`; the root answer fed back to predict EOS uses `T+1`. No gap tokens are inserted. For example `[e,g,q0]` uses `[3,7,8]`, then `[a,b,g,q0]` uses `[1,3,7,8]`. Training and greedy generation use the same mapping; the direct stage needs no custom IDs. `--recursive-positions local` starts positions at zero in each frame, as in the original `recursive-left` default. For an **order-only** comparison, specify the same position mode in both curricula. No positional embedding weights are copied.
+
+Before the direct stage, top-down training runs the binary child rows and the longer root rows separately to avoid padding every child up to the root width. All supervised tokens enter a single mean CE; grouping can change rounding and dropout masks. With optional `--short-row-attention` and head dimension 4, child rows always qualify and the root qualifies through stage 9 (width `k+3`); evaluation always uses SDPA. Stage logs include `root_operands` and, in endpoint mode, the `prompt_position_ids` for each frame including q0. The selected mode is recorded and checked on resume.
+
+When using `looped.run_queue`, pass `--final-sweep-only` and `--extra --curriculum recursive-top-down ...`. Use a **different output root per curriculum and position mode**: the queue skips completed directories and its default names do not encode either setting. The historical `run_recursive_left.sh` remains bottom-up only.
+
 ### Inductive internalization (T=25)
 
 `--curriculum inductive` implements the paper's unpadded **linear composition** curriculum (Appendix E): at stride `k` the targets after the input and q0 are `q_k, q_2k, ..., q_(floor(T/k)*k), EOS`. Do not append q_T unless k divides T. Stage 1 supervises the full trace; stage 2 at T=25 ends at q24; stage 25 supervises only q25 then EOS. Four tied passes are active throughout. All other settings and evaluation seeds match the left-removal pilot.

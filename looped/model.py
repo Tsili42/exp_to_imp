@@ -216,11 +216,14 @@ class Decoder(nn.Module):
             raise ValueError('variable pass counts require a tied stack and 1 <= passes <= loops')
         self.active_loops = passes
 
-    def forward(self, ids, return_hidden=False, *, attention_stats=None):
+    def forward(self, ids, return_hidden=False, *, attention_stats=None, position_ids=None):
         if ids.ndim != 2 or not 0 < ids.size(1) <= self.context:
             raise ValueError("ids must be [batch,time] with 0 < time <= context")
-        pos = torch.arange(ids.size(1), device=ids.device)
-        x0 = x = self.emb_drop(self.wte(ids) + self.wpe(pos))
+        if position_ids is None:
+            position_ids = torch.arange(ids.size(1), device=ids.device)
+        elif position_ids.shape not in (ids.shape, ids.shape[1:]):
+            raise ValueError('position_ids must be [time] or match ids')
+        x0 = x = self.emb_drop(self.wte(ids) + self.wpe(position_ids))
         # Two layers × four loops means A,B,A,B,A,B,A,B (A and B are distinct).
         depth = self.active_loops * self.layers_per_loop
         for i in range(depth):

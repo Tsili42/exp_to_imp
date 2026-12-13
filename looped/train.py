@@ -17,7 +17,8 @@ from .loop_schedule import progressive_passes
 from .model import Decoder
 from .nextlat import LatentDynamics, nextlat_losses
 from .position_transfer import transfer_retained_
-from .recursive import frames
+from .recursive import (RECURSIVE_CURRICULA, endpoint_prompts, frames, position_mode,
+                        teacher_positions, top_down_loss)
 
 
 def stage_ends(steps, stages):
@@ -28,9 +29,9 @@ def stage_ends(steps, stages):
 
 
 def curriculum_ends(steps, T, curriculum):
-    if curriculum == 'recursive-left':
+    if curriculum in RECURSIVE_CURRICULA:
         if T < 2:
-            raise ValueError('recursive-left requires T >= 2')
+            raise ValueError(f'{curriculum} requires T >= 2')
         # T-1 active nodes initially. No extra optimizer reset for the
         # additional direct-answer budget after the last contraction.
         slots = stage_ends(steps, T)
@@ -67,11 +68,13 @@ def main(a):
         raise ValueError("--ood-diagnostics probes q_k and requires left removal")
     if a.loop_schedule == 'progressive' and (a.arch, a.curriculum, a.layers_per_loop) != ('tied', 'left', 1):
         raise ValueError('progressive schedule is defined for one tied block and left removal')
-    recursive = a.curriculum == 'recursive-left'
+    recursive = a.curriculum in RECURSIVE_CURRICULA
+    a.recursive_positions = position_mode(a.curriculum, a.recursive_positions)
+    anchored = a.recursive_positions == 'endpoint'
     if a.short_row_attention and not recursive:
-        raise ValueError('--short-row-attention is reserved for recursive-left')
+        raise ValueError('--short-row-attention requires a recursive curriculum')
     if recursive and (a.experts or a.attention_entropy or a.nextlat_h or a.nextlat_kl):
-        raise ValueError('recursive-left uses isolated padded frames; MoE, attention entropy and NextLat require flat traces')
+        raise ValueError('recursive curricula use isolated frames; MoE, attention entropy and NextLat require flat traces')
     ends = curriculum_ends(a.steps, a.T, a.curriculum)
     device = torch.device(a.device)
     torch.manual_seed(a.seed)
@@ -139,6 +142,8 @@ def main(a):
         arch_label += '-pos-' + a.position_transfer
     if a.attention_entropy:
         arch_label += f'-attnent{a.attention_entropy:g}'
+    if recursive and a.recursive_positions != position_mode(a.curriculum):
+        arch_label += '-pos-' + a.recursive_positions
     run = f'C{a.n}-T{a.T}-{arch_label}-{a.curriculum}-s{a.seed}'
     if a.ood_diagnostics or a.bias_sweep or mixture_g is not None:
         run += f'-{a.train_distribution}'
@@ -157,6 +162,7 @@ def main(a):
         os.replace(tmp,ckpt)
     if a.resume:
         s = torch.load(ckpt, map_location='cpu', weights_only=True)
+        s['cfg'].setdefault('recursive_positions', 'local')
         s['cfg'].setdefault('short_row_attention', False)
         s['cfg'].setdefault('attention_entropy', 0.)
         s['cfg'].setdefault('position_transfer','none')
@@ -191,6 +197,8 @@ def main(a):
     aux_bucket = torch.zeros((),device=device); load_bucket = torch.zeros(max(a.experts,1),device=device)
     while done < a.steps and (a.stop_after is None or done < a.stop_after):
         new_stage = bisect_right(ends,done)+1
+        # Cached lookup, including the first update after a mid-stage resume.
+        plan = frames(a.T, new_stage, a.curriculum) if recursive else ()
         if new_stage != stage:
             if stage is not None:
                 if new_stage != stage + 1:
@@ -205,16 +213,25 @@ def main(a):
             model.set_active_loops(depths[stage - 1])
             details = {}
             if recursive:
-                plan = frames(a.T, stage)
                 details = dict(end_step=ends[stage-1], explicit_states=len(plan),
-                               frames=[dict(f._asdict()) for f in plan])
+                               frames=[dict(f._asdict()) for f in plan],
+                               root_operands=len(plan[-1].args))
+                if anchored:
+                    details['prompt_position_ids'] = endpoint_prompts(a.T, plan)
             emit('stage',step=done,stage=stage,**details)
         x,y,_ = batch(a.n,a.T,a.batch_size,stage,a.curriculum,device,g,mixture_generator=mixture_g)
+        # Once only the root remains, use the unmodified dense path.
+        positions = (teacher_positions(a.T, stage, a.curriculum, a.batch_size, device)
+                     if anchored and len(plan) > 1 else None)
         opt.zero_grad(set_to_none=True)
         with precision():
             attention_stats = [] if a.attention_entropy else None
-            logits, hidden = model(x, return_hidden=True, attention_stats=attention_stats)
-            loss = F.cross_entropy(logits.flatten(0,1), y.reshape(-1), ignore_index=-1)
+            if a.curriculum == 'recursive-top-down' and len(plan) > 1:
+                loss = top_down_loss(model, x, y, plan, positions)
+            else:
+                logits, hidden = model(x, return_hidden=True, attention_stats=attention_stats,
+                                       position_ids=positions)
+                loss = F.cross_entropy(logits.flatten(0,1), y.reshape(-1), ignore_index=-1)
             # mean_ce stays the task loss; the MoE load-balancing term is logged separately.
             total = loss if not a.experts else loss + a.moe_aux_coef * model.moe_aux
             if nextlat:
@@ -265,11 +282,11 @@ def main(a):
                 # trace the model emits); strict_acc = q_T immediately followed by EOS. Fixed seeds per stage/law.
                 expected = a.T-stage+2 if a.curriculum in ('left', 'right') else None
                 if recursive:
-                    expected = len(frames(a.T, stage)) + 1  # includes EOS
+                    expected = len(plan) + 1  # includes EOS
                 with torch.no_grad(), precision():
                     ev = {name: evaluate(model, a.n, a.T, stage, a.curriculum, device, seed=700000 + 100*stage + i,
                                          examples=a.stage_eval, batch_size=a.batch_size, p=p,
-                                         expected_length=expected)
+                                         expected_length=expected, recursive_positions=a.recursive_positions)
                           for i, (name, p) in enumerate([('id', None), ('ood', 0.8)])}
                 emit('stage_eval', step=done, stage=stage, examples_per_distribution=a.stage_eval, **ev)
             if a.ood_diagnostics:
@@ -289,7 +306,8 @@ def main(a):
     model.eval()
     with torch.no_grad(), precision():
         scores = {name:evaluate(model,a.n,a.T,stage,a.curriculum,device,seed=900000+i,
-                                examples=a.eval_examples,batch_size=a.batch_size,p=p)
+                                examples=a.eval_examples,batch_size=a.batch_size,p=p,
+                                recursive_positions=a.recursive_positions)
                   for i,(name,p) in enumerate([('id',None),('ood',0.8)])}
         if a.ood_diagnostics or a.bias_sweep:
             # Retain the original uniform and p=.8 test inputs; new p cells have their own
@@ -297,7 +315,8 @@ def main(a):
             sweep = {'uniform':scores['id'], '0.8':scores['ood']}
             for j,p in enumerate((0.2,0.4,0.6)):
                 sweep[str(p)] = evaluate(model,a.n,a.T,stage,a.curriculum,device,seed=910000+j,
-                                         examples=a.eval_examples,batch_size=a.batch_size,p=p)
+                                         examples=a.eval_examples,batch_size=a.batch_size,p=p,
+                                         recursive_positions=a.recursive_positions)
             emit('bias_sweep',step=done,stage=stage,examples_per_distribution=a.eval_examples,scores=sweep)
     emit('final',step=done,stage=stage,examples_per_distribution=a.eval_examples,**scores)
 
@@ -339,7 +358,11 @@ def parse():
     p.add_argument('--inject-alpha-decay', type=float, default=0.01,
                    help='AdamW weight decay on alpha only (all other parameters keep 0.01).')
     p.add_argument('--curriculum', choices=CURRICULA,default='left',
-                   help='recursive-left: isolated balanced-tree returns; remove one shortest span, leftmost first, per stage')
+                   help='Recursive schedules evaluate bottom-up; recursive-left removes shortest spans first, '
+                        'recursive-top-down removes one non-root node breadth-first, left to right.')
+    p.add_argument('--recursive-positions', choices=('local', 'endpoint'),
+                   help='Local row indices (recursive-left default), or rightmost leaf IDs and fixed q0 at T '
+                        '(recursive-top-down default).')
     p.add_argument('--precision',choices=['bf16','fp32'],default='bf16'); p.add_argument('--device',default='cuda')
     p.add_argument('--out',type=Path,required=True); p.add_argument('--resume',action='store_true')
     return p.parse_args()
