@@ -14,6 +14,7 @@ from torch.nn import functional as F
 
 from .data import CURRICULA, batch, evaluate
 from .loop_schedule import progressive_passes
+from .self_training import make_stage, student_batch
 from .model import Decoder
 from .nextlat import LatentDynamics, nextlat_losses
 from .position_transfer import transfer_retained_
@@ -56,6 +57,10 @@ def first_state_probe(model, args, stage, p, device):
 
 
 def main(a):
+    if a.self_train and (a.curriculum != 'left' or a.arch != 'untied' or a.experts or
+                         a.train_distribution != 'uniform' or a.position_transfer != 'none' or
+                         a.input_injection != 'none' or a.loop_norm != 'none'):
+        raise ValueError('--self-train requires the standard dense untied uniform left setup')
     if not math.isfinite(a.attention_entropy) or a.attention_entropy < 0:
         raise ValueError('--attention-entropy must be a finite nonnegative coefficient')
     if a.switch_eval < 0 or a.stage_eval < 0:
@@ -124,6 +129,7 @@ def main(a):
 
     opt = optimizer()
     stage = None
+    self_inputs = None
     done = 0
     arch_label = f'{a.arch}{a.loops}' if a.layers_per_loop == 1 else f'{a.arch}{a.layers_per_loop}x{a.loops}'
     depths = [a.loops if a.loop_schedule == 'fixed' else progressive_passes(k, a.T, a.loops)
@@ -145,6 +151,8 @@ def main(a):
     if recursive and a.recursive_positions != position_mode(a.curriculum):
         arch_label += '-pos-' + a.recursive_positions
     run = f'C{a.n}-T{a.T}-{arch_label}-{a.curriculum}-s{a.seed}'
+    if a.self_train:
+        run += '-self'
     if a.ood_diagnostics or a.bias_sweep or mixture_g is not None:
         run += f'-{a.train_distribution}'
     def emit(kind, **kw):
@@ -155,13 +163,17 @@ def main(a):
             print(line,file=f)
     def save():
         tmp = ckpt.with_suffix('.tmp')
-        torch.save(dict(cfg=cfg, model=model.state_dict(), opt=opt.state_dict(), done=done, stage=stage,
+        # Mid-stage resumes must use the *old* frozen teacher's dataset, not
+        # regenerate it from the partially updated student. No teacher checkpoint.
+        pending = self_inputs if a.self_train and done not in ends else None
+        torch.save(dict(cfg=cfg, self_inputs=pending, model=model.state_dict(), opt=opt.state_dict(), done=done, stage=stage,
                         data_rng=g.get_state(), mixture_rng=mixture_g.get_state() if mixture_g is not None else None,
                         cpu_rng=torch.get_rng_state(),
                         cuda_rng=torch.cuda.get_rng_state(device) if device.type=='cuda' else None), tmp)
         os.replace(tmp,ckpt)
     if a.resume:
         s = torch.load(ckpt, map_location='cpu', weights_only=True)
+        s['cfg'].setdefault('self_train', False)
         s['cfg'].setdefault('recursive_positions', 'local')
         s['cfg'].setdefault('short_row_attention', False)
         s['cfg'].setdefault('attention_entropy', 0.)
@@ -180,6 +192,8 @@ def main(a):
         if device.type=='cuda':
             torch.cuda.set_rng_state(s['cuda_rng'], device)
         stage, done = s['stage'], s['done']
+        if a.self_train and stage > 1 and done not in ends:
+            self_inputs = s['self_inputs'].to(device)
         del s
     model.set_active_loops(depths[(stage or 1) - 1])  # includes mid-stage resume / eval-only resume
     emit('setup',config=cfg,done=done,stage_passes=depths,parameters=sum(p.numel() for p in model.parameters()),
@@ -219,7 +233,18 @@ def main(a):
                 if anchored:
                     details['prompt_position_ids'] = endpoint_prompts(a.T, plan)
             emit('stage',step=done,stage=stage,**details)
-        x,y,_ = batch(a.n,a.T,a.batch_size,stage,a.curriculum,device,g,mixture_generator=mixture_g)
+            if a.self_train and stage > 1:
+                started = time.monotonic()
+                with precision():
+                    self_inputs, audit = make_stage(model, a.n, a.T, stage, ends[stage-1]-done,
+                                                    a.batch_size, device, g)
+                emit('self_labels', step=done, stage=stage, teacher_stage=stage-1,
+                     generation_seconds=time.monotonic()-started, **audit)
+                start_time = time.monotonic()
+        if a.self_train and stage > 1:
+            x,y = student_batch(self_inputs[done - ends[stage-2]], a.n, a.T)
+        else:
+            x,y,_ = batch(a.n,a.T,a.batch_size,stage,a.curriculum,device,g,mixture_generator=mixture_g)
         # Once only the root remains, use the unmodified dense path.
         positions = (teacher_positions(a.T, stage, a.curriculum, a.batch_size, device)
                      if anchored and len(plan) > 1 else None)
@@ -289,6 +314,19 @@ def main(a):
                                          expected_length=expected, recursive_positions=a.recursive_positions)
                           for i, (name, p) in enumerate([('id', None), ('ood', 0.8)])}
                 emit('stage_eval', step=done, stage=stage, examples_per_distribution=a.stage_eval, **ev)
+                if a.self_train:
+                    # Extra fixed panels, independent of headline draws and training.
+                    # Allows paired comparison of new vs inherited final errors.
+                    panel = {}
+                    with torch.no_grad(), precision():
+                        for j, (name, p) in enumerate([('id', None), ('ood', .8)]):
+                            offsets = torch.empty(a.stage_eval, dtype=torch.long, device=device)
+                            score = evaluate(model, a.n, a.T, stage, 'left', device, seed=960000+j,
+                                             examples=a.stage_eval, batch_size=a.batch_size, p=p,
+                                             offsets=offsets)
+                            assert (offsets == 0).sum().item() / a.stage_eval == score['paper_acc']
+                            panel[name] = offsets.tolist()
+                    emit('paired_offsets', step=done, stage=stage, **panel)
             if a.ood_diagnostics:
                 from .fixed_distance import fixed_distance_probe
                 from .region_probe import region_probe, drift_probe
@@ -328,6 +366,8 @@ def parse():
                              ('dropout',float,.1),('eval-examples',int,4096),('probe-examples',int,1024),
                              ('log-every',int,500),('checkpoint-every',int,5000),('stop-after',int,None)]:
         p.add_argument('--'+name,type=typ,default=default)
+    p.add_argument('--self-train', action='store_true',
+                   help='After true CoT, train on the previous stage’s greedy trace minus its first state.')
     p.add_argument('--train-distribution', choices=['uniform','broad'],default='uniform')
     p.add_argument('--ood-diagnostics',action='store_true',help='Measure fixed-distance, regional shifts and final bias sweep for left removal.')
     p.add_argument('--bias-sweep', action='store_true', help='Final evaluation at p=.2,.4,.6 as well as uniform and .8.')

@@ -87,7 +87,7 @@ def batch(n, T, B, stage, curriculum, device, generator, p=None, *, mixture_gene
 
 @torch.no_grad()
 def evaluate(model, n, T, stage, curriculum, device, seed, examples=640, batch_size=128, p=None,
-             *, expected_length=None, recursive_positions=None):
+             *, expected_length=None, recursive_positions=None, offsets=None):
     """Greedy decode from symbols + q_0 (never from teacher states).
 
     Both recursive schedules generate one discrete state per non-root node
@@ -115,6 +115,11 @@ def evaluate(model, n, T, stage, curriculum, device, seed, examples=640, batch_s
     the full denominator, not just completed examples.
     """
     _check(n, T, stage, curriculum)
+    # Optional paired diagnostic: -1 means invalid state or no EOS.
+    if offsets is not None:
+        if curriculum != 'left' or offsets.shape != (examples,) or offsets.dtype != torch.long:
+            raise ValueError('offsets requires left removal and a long vector, one per example')
+        offsets.fill_(-1)
     if examples < 1 or batch_size < 1:
         raise ValueError('examples and batch_size must be positive')
     cfg = getattr(model, 'config', None)
@@ -142,6 +147,8 @@ def evaluate(model, n, T, stage, curriculum, device, seed, examples=640, batch_s
             B = min(examples - start, batch_size)
             symbols = _symbols(n, T, B, device, gen, p)
             final = symbols.sum(1).remainder_(n).add_(n)
+            if offsets is not None:
+                row_ids = torch.arange(start, start+B, device=device)
             if children:
                 # Run the same local frames as in training, but never compute
                 # teacher returns. A wrong (valid) return propagates to its parent.
@@ -198,6 +205,10 @@ def evaluate(model, n, T, stage, curriculum, device, seed, examples=640, batch_s
                 # Select survivors only once, avoiding wasted model forwards on
                 # finished rows. Every survivor is still at the same time step.
                 keep = (~done).nonzero(as_tuple=True)[0]
+                if offsets is not None:
+                    valid = done & (window[:, -1] >= n) & (window[:, -1] < eos)
+                    offsets[row_ids] = torch.where(valid, (window[:, -1] - final) % n, -1)
+                    row_ids = row_ids.index_select(0, keep)
                 if not len(keep):
                     break
                 window = torch.cat((window, nxt[:, None]), dim=1).index_select(0, keep)
