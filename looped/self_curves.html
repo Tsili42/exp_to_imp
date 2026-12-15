@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>C@@N@@ · Self-generated versus true traces</title>
+<style>
+:root {
+ --host-bg:var(--background); --paper:light-dark(#fcfbf9,#141413); --plate:light-dark(#f4f1ea,#1c1b19);
+ --ink:light-dark(#1a1917,#e8e5de); --ink-soft:light-dark(#4e4a44,#bcb7ae); --rule:light-dark(#dcd8d0,#3c3a36);
+ --link:light-dark(#1f4e79,#8fb8de); --sage:light-dark(#226342,#7fcea1); --terra:light-dark(#a63a2a,#f29e8c);
+ --shade:light-dark(#dde9e2,#24392d); --cursor:light-dark(#94560b,#ffbc6e);
+ --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; --serif:'Iowan Old Style',Georgia,serif;
+ --s0:light-dark(#036b80,#50c2d1);--s1:light-dark(#ad4926,#f69b78);--s2:light-dark(#6f499d,#bd9cec);
+ --s3:light-dark(#337634,#8ccf74);--s4:light-dark(#ae3360,#f08ab2);--s5:light-dark(#7f5e02,#ecc565);
+ --s6:light-dark(#375cb9,#86a6ff);--s7:light-dark(#856246,#d4b28d);--s8:light-dark(#007660,#49c5a3);--s9:light-dark(#705475,#d0a1da);
+}
+*{box-sizing:border-box}body{background:var(--paper);color:var(--ink);margin:0;padding:clamp(24px,4vw,48px);font:400 max(13px,var(--font-size,15px))/1.48 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-variant-numeric:tabular-nums}main{max-width:1060px;margin:auto}
+h1,h2,h3,p,figure{margin:0}h1,h2{font-family:var(--serif);letter-spacing:-.02em}h1{font-size:clamp(25px,3.4vw,34px);line-height:1.13;margin:.19em 0 .38em}h2{font-size:21px;margin:1.1em 0 .4em}h3{font-weight:600;font-size:1em}p{max-width:82ch;margin:.45em 0}small,.note,.key,.caption{font-size:max(13px,.9em);color:var(--ink-soft)}.kicker{font:13px var(--mono);color:var(--ink-soft)}.controls,.line,.key,.heading{display:flex;gap:8px 15px;align-items:center;flex-wrap:wrap}.controls{border:solid var(--rule);border-width:1px 0;padding:12px 0;margin:13px 0 10px}.field{display:flex;gap:6px;align-items:center;font-weight:600}.field span{font-size:13px}.line{margin:8px 0}.line label{display:inline-flex;gap:6px;align-items:center}.heading{justify-content:space-between;gap:4px}output{color:var(--link);font-weight:600}select,button,input{font:inherit;color:inherit;accent-color:var(--link);cursor:pointer}select,button{min-height:33px;background:var(--paper);border:1px solid var(--rule);border-radius:4px;padding:4px 9px}select{font-weight:500;min-width:0}button:hover,select:hover{border-color:var(--ink-soft)}button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visible{outline:2px solid var(--link);outline-offset:3px}input[type=range]{min-width:60px;width:130px;margin:0 3px}input[type=checkbox]{width:16px;height:16px;margin:0}
+#seeds{display:grid;grid-template-columns:repeat(10,minmax(0,1fr));gap:5px;margin:10px 0 12px}#seeds button{color:var(--ink-soft);padding:4px 0;font:13px var(--mono);font-weight:500}#seeds button[aria-pressed=true]{background:var(--plate);color:var(--col);box-shadow:inset 0 -3px 0 var(--col);font-weight:bold}#seeds button:hover{border-color:var(--col)}.key{gap:6px 16px;margin:8px 0 12px}.key span{display:inline-flex;align-items:center;gap:7px}.sample{display:inline-block;width:27px;border-top:3px solid var(--ink)}.sample.ref{border-top:2.3px dashed var(--link)}.sample.chance{border-top:2px dotted var(--ink-soft)}.sample.direct{border:0;background:var(--shade);height:14px}
+.figures{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px}figure{min-width:0;background:var(--plate);padding:10px 12px 7px}figure svg{display:block;width:100%;touch-action:pan-y;overflow:visible;cursor:crosshair}.loss{margin-top:10px}.reading{font:600 14px var(--mono)}svg text{font:13px -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;fill:var(--ink-soft)}.axis{stroke:var(--rule);stroke-width:1}.chanceLine{stroke:var(--ink-soft);stroke-width:1.2;stroke-dasharray:2 4}.mark{stroke:var(--cursor);stroke-width:1.35;stroke-dasharray:3 3}.entry{fill:none;stroke:var(--col);stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round}.comparison{fill:none;stroke:var(--link);stroke-width:2.2;stroke-dasharray:6 4}.average{fill:none;stroke:var(--ink);stroke-width:3.2;stroke-linejoin:round;stroke-linecap:round}.band{fill:var(--shade)}.dot{stroke:var(--plate);stroke-width:1;fill:var(--ink)}.dot.marked{stroke:var(--cursor);stroke-width:2.5}.stage{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:7px 18px;align-items:center;margin:12px 0 4px}.stage input{width:calc(100% - 6px)}.stage output{font-weight:600;white-space:nowrap}.scroll{overflow:auto}table{width:100%;font-size:max(13px,.94em);border-collapse:collapse;border-block:1.5px solid var(--ink);margin:7px 0}th,td{padding:7px 6px;text-align:right;border-bottom:1px solid var(--rule);white-space:nowrap}th{font-weight:600;border-bottom:1px solid var(--ink)}th:first-child,td:first-child{text-align:left}tr:last-child td{border:0}summary{color:var(--link);cursor:pointer;margin:12px 0 6px}details{font-size:max(13px,.93em)}.clear{background:none;border:none;color:var(--link);font-size:13px;text-decoration:underline;text-underline-offset:3px;padding-inline:3px}.seedNo{color:var(--col);font-weight:600}.strong{font-weight:600}#rowDetail{min-height:1.5em}a{color:var(--link)}
+@media(max-width:880px){.figures{grid-template-columns:minmax(0,1fr)}.controls{gap:8px 12px}.field{gap:5px}}
+@media(max-width:550px){#seeds{grid-template-columns:repeat(5,1fr)}select{font-size:14px}.field{display:flex;justify-content:space-between;width:100%}.field select{width:66%}figure{padding:9px 8px 5px}.line{gap:6px 9px}.key{gap:5px 12px}.stage{gap:5px 10px}th,td{padding:6px 4px}input[type=range]{width:100px}#comparisonLabel{width:100%}.reading{font-size:13px}}
+</style></head><body><main>
+<div class="kicker">C@@N@@ · Four untied layers · Left removal · 50,000 updates</div>
+<h1>What changes when the model writes its own labels?</h1>
+<p>After full chain-of-thought training, each stage drops the first state from the previous model’s predictions. The vanilla curriculum drops it from the correct trace.</p>
+<div class="controls"><label class="field">Length <select id="T"><option>15</option><option selected>25</option></select></label><label class="field">Show runs for <select id="arm"><option value="self">Self-training</option><option value="vanilla">Vanilla</option></select></label></div>
+<div class="line"><label for="how">Seeds shown <output id="count"></output></label><input type="range" id="how" min="0" max="10" value="4"><button class="clear" id="none">None</button><button class="clear" id="all">All</button></div>
+<div id="seeds" role="group" aria-label="Toggle individual seeds"></div>
+<div class="key"><span><i class="sample"></i>Self-training mean</span><span><i class="sample ref"></i>Vanilla mean</span><span><i class="sample chance"></i>Chance</span></div>
+<div class="figures">
+<figure><h3>IID · uniform symbols</h3><svg role="img" id="iid" aria-label="Uniform final-state accuracy by stage"></svg></figure>
+<figure><h3>OOD · p = .8</h3><svg role="img" id="p8" aria-label="Shifted final-state accuracy by stage"></svg></figure>
+</div>
+<div class="stage"><label for="step">Stage <output id="stage"></output></label><input id="step" type="range" min="1" max="25" value="25"></div>
+<p id="readout"></p>
+<p class="note">Accuracy is the final state before EOS after free greedy generation on 1,024 prompts per distribution. Both means always include ten seeds. Click a curve area or move the stage slider to inspect an endpoint.</p>
+<details><summary>Individual accuracies at this stage</summary><div class="scroll"><table><thead><tr><th rowspan="2">Seed</th><th colspan="2">Self-training</th><th colspan="2">Vanilla</th></tr><tr><th>IID</th><th>p=.8</th><th>IID</th><th>p=.8</th></tr></thead><tbody id="runs"></tbody></table></div></details>
+<h2>Which mistakes persist?</h2><p id="label"></p>
+<div class="scroll"><table><thead><tr><th>Fixed prompts</th><th>New error</th><th>Repaired</th><th>Same error</th><th>Other errors¹</th></tr></thead><tbody id="pairs"></tbody></table></div>
+<p class="note">Self-training only. Each percentage uses all prompts, averaged over ten seeds. A separate set of 1,024 prompts per law is held fixed across stages. “Same error” means the same wrong final state at both stages. ¹Wrong at both stages, but the wrong state changed or a response was invalid. Remaining prompts were correct at both stages.</p>
+<h2>Final evaluation on fresh inputs</h2><div class="scroll"><table><thead><tr><th>Law</th><th>Self &gt;95%</th><th>Vanilla &gt;95%</th><th>Self mean ± SD</th><th>Vanilla mean ± SD</th></tr></thead><tbody id="end"></tbody></table></div>
+<p class="note">4,096 prompts per law, scored separately from the stage curves. Shifted symbols are independent Binomial(@@D@@, p). SD is the sample standard deviation across ten trained models. Vanilla runs are archived controls, not fresh reruns. Neither arm trains on shifted prompts.</p>
+</main><script>
+'use strict';
+const d=@@DATA@@, n=@@N@@, $=id=>document.getElementById(id), ix=Array.from({length:10},(_,i)=>i);
+const pct=v=>(v*100).toFixed(1)+'%', avg=a=>a.reduce((x,y)=>x+y)/a.length;
+let sel=new Set([0,1,2,3]);
+function plot(key,group,k,t){
+ const svg=$(key),w=Math.max(246,Math.floor(svg.getBoundingClientRect().width)),h=243;
+ svg.setAttribute('viewBox',`0 0 ${w} ${h}`);
+ const X=i=>54+i*(w-72)/(t-1),Y=v=>194-177*v;
+ const line=(cl,x,y,u,v)=>`<line class="${cl}" x1="${x}" y1="${y}" x2="${u}" y2="${v}"/>`;
+ const text=(x,y,v,a='middle')=>`<text x="${x}" y="${y}" text-anchor="${a}">${v}</text>`;
+ let s='<text text-anchor="middle" transform="translate(13 106) rotate(-90)">Final accuracy (%)</text>';
+ for(const a of [0,25,50,75,100])s+=line('axis',X(0),Y(a/100),X(t-1),Y(a/100))+text(47,Y(a/100)+4,a,'end');
+ for(const a of [1,5,10,15,20,25].filter(a=>a<=t))s+=text(X(a-1),212,a);
+ s+=text((w+36)/2,234,'Curriculum stage (index)')+line('chanceLine',X(0),Y(1/n),X(t-1),Y(1/n));
+ const path=(values,cl,style='')=>`<polyline class="${cl}" ${style} points="${values.map((v,i)=>X(i)+','+Y(v)).join(' ')}"/>`;
+ for(const j of sel)s+=path(group[$('arm').value][key][j],'entry',`style="--col:var(--s${j})"`);
+ for(const a of ['self','vanilla']){
+  const v=group[a][key][0].map((_,i)=>avg(group[a][key].map(r=>r[i])));
+  s+=path(v,a==='self'?'average':'comparison');
+ }
+ svg.innerHTML=s+line('mark',X(k),12,X(k),198);
+ svg.onclick=e=>{$('step').value=1+Math.round((e.clientX-svg.getBoundingClientRect().left-54)*(t-1)/(w-72));render()};
+}
+function render(){
+ const t=+$('T').value,g=d[t];$('step').max=t;const k=+$('step').value-1;
+ $('stage').textContent=`${k+1} / ${t}`;$('how').value=sel.size;$('count').textContent=sel.size+'/10';
+ ix.forEach(i=>$('seeds').children[i].setAttribute('aria-pressed',sel.has(i)));
+ for(const key of ['iid','p8'])plot(key,g,k,t);
+ const val=(a,key)=>pct(avg(g[a][key].map(r=>r[k])));
+ $('readout').textContent=`Stage ${k+1}, self-training vs vanilla: IID ${val('self','iid')} vs ${val('vanilla','iid')}; p=.8 ${val('self','p8')} vs ${val('vanilla','p8')}.`;
+ const row=c=>'<tr>'+c.map(v=>'<td>'+v+'</td>').join('')+'</tr>';
+ $('runs').innerHTML=ix.map(i=>row([42+i,...['self','vanilla'].flatMap(a=>['iid','p8'].map(l=>pct(g[a][l][i][k])))] )).join('');
+ $('label').textContent=k===0?'Stage 1 uses only correct labels. Select a later stage for a paired comparison.':`Stage ${k} → ${k+1}: ${pct(g.labels[k-1])} of the final-state training labels generated on fresh uniform examples were wrong. No mistakes were corrected.`;
+ $('pairs').innerHTML=k===0?row(['No transition','—','—','—','—']):['uniform','0.8'].map((a,i)=>row([i?'p = .8':'IID',...g.pairs[a][k-1].map(pct)])).join('');
+ $('end').innerHTML=g.summary.map(r=>row([r.law==='uniform'?'IID':'p = '+r.law,r.self_success+'/10',r.vanilla_success+'/10',...['self','vanilla'].map(a=>pct(r[a+'_mean'])+' ± '+(r[a+'_sd']*100).toFixed(1)+' pp')])).join('');
+}
+for(const i of ix){const b=document.createElement('button');b.textContent=42+i;b.style.setProperty('--col',`var(--s${i})`);b.onclick=()=>{sel.has(i)?sel.delete(i):sel.add(i);render()};$('seeds').appendChild(b)}
+function show(v){sel=new Set(ix.slice(0,v));render()}
+$('none').onclick=()=>show(0);$('all').onclick=()=>show(10);$('how').oninput=e=>show(+e.target.value);
+$('T').onchange=()=>{$('step').max=$('T').value;$('step').value=$('T').value;render()};$('arm').onchange=render;$('step').oninput=render;window.addEventListener('resize',render);render();
+</script></body></html>
