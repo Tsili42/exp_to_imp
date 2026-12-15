@@ -122,3 +122,46 @@ Run `bash looped/smoke_ood.sh FRESH_DIR PASSES` and then `bash looped/run_ood.sh
 [Four-pass paired OOD study: treatment/control, counterfactual prefix and suffix shifts, and fixed-distance probes](results/ood-breadth-t25/README.md).
 
 [25-pass paired OOD study](results/ood-breadth-t25-25/README.md) · [Cross-depth comparison (4 vs 10 vs 25 passes, 36 runs)](results/ood-depth-comparison/README.md).
+
+### Self-trained left removal
+
+```bash
+python -m looped.train --arch untied --loops 4 --curriculum left --self-train \
+  --n 5 --T 25 --seed 42 --stage-eval 1024 --bias-sweep --log-every 100 \
+  --out runs/self-C5-T25-s42
+```
+
+Stage 1 is unchanged: true full CoT. Before the first update of each stage
+`k = 2..T`, the model at the end of `k-1` (eval, no dropout or gradients)
+labels a new uniform dataset. It sees only the prompt `x, q0`. Greedy decode
+`T-k+2` successive state tokens, including the one we will discard. Restrict the
+**format**, not the answers: use the highest scoring state at each slot then
+append EOS. Drop only the first generated state. If the teacher emitted `a b c`,
+the student input is `x q0 b c` and the non-masked targets are `b c EOS`.
+Wrong states remain in both inputs and labels. No filtering or gold correction.
+At the final stage two generated states become one. The student continues with
+its own weights and reset AdamW, using the data once. Keep the original 50,000
+updates, batch size 128, T stages, prompt RNG grouping, dropout and dense CE.
+Generation adds compute but no updates. A KV cache speeds up generation only;
+BF16 rounding can differ near ties. Mid-stage resume restores the pre-generated
+inputs, not a new teacher. The default without `--self-train` is unchanged.
+
+`self_labels` audits each generated training set **after** construction:
+counts of correct retained states, exact retained traces, and final error
+modulo n by raw input sum (`final_offset_by_sum[sum][offset]`). `format_overrides`
+counts prompts where unconstrained argmax would disagree with the prescribed
+state/EOS grammar at least once. No audit statistic feeds into training.
+
+Evaluation is always **unconstrained** full greedy generation from `x,q0`.
+`stage_eval` and `bias_sweep` use the ordinary independent test panels;
+`paper_acc` checks the last state before the first EOS. With `--stage-eval`,
+`paired_offsets` also tracks the same separate held-out uniform and p=.8 prompts
+across all stages (seeds 960000/960001). Entries are `(generated final state -
+true final state) mod n`, or -1 if invalid or unterminated. This distinguishes
+new errors from repeated errors on the same input. It does not establish their
+cause. The ordinary `probe` is a first-state diagnostic, not final accuracy.
+
+`bash looped/run_self_training.sh FRESH_ROOT both 25 3` queues seeds 42–51
+for both counters at T=25 (replace with 15 for T=15). `L4` in queue file names
+is a historical depth label; check `config.arch=untied` and `unique_blocks=4`.
+Only compressed metrics are exported from the jobs, not model weights.

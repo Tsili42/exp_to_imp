@@ -63,6 +63,7 @@ def main():
                    help='JSON object name -> list of extra train.py args; each run is repeated per variant (dir suffix -V<name>)')
     p.add_argument('--skip', nargs='*', default=[], help='T:loops:seedspec runs that already exist elsewhere')
     p.add_argument('--gpus', type=int, default=None)
+    p.add_argument('--spread', action='store_true', help='Fill one slot per GPU before starting concurrent runs.')
     p.add_argument('--per-gpu', type=int, default=2)
     p.add_argument('--extra', nargs=argparse.REMAINDER, default=[], help='common train.py args')
     a = p.parse_args()
@@ -82,6 +83,8 @@ def main():
     jobs.sort(key=lambda j: (-COST[j[2]] * j[1], -j[4]))
     gpus = a.gpus or int(subprocess.check_output(['nvidia-smi', '-L']).decode().count('GPU '))
     slots = [g for g in range(gpus) for _ in range(a.per_gpu)]
+    if a.spread:
+        slots = list(range(gpus)) * a.per_gpu
     a.root.mkdir(parents=True, exist_ok=True)
     print(json.dumps(dict(event='queue', jobs=len(jobs), slots=len(slots))), flush=True)
     running, failed = {}, []

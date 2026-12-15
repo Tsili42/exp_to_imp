@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# bash looped/run_self_training.sh FRESH_ROOT pilot  OR  FRESH_ROOT N T [per_gpu]
+# bash looped/run_self_training.sh FRESH_ROOT pilot  OR  FRESH_ROOT {3|5|both} T [per_gpu]
 set -euo pipefail
 export OMP_NUM_THREADS=1
 root=${1:?fresh output root}; mode=${2:?pilot or counter}
@@ -7,7 +7,8 @@ mkdir -p "$root"
 [[ ! -e "$root/main" && ! -e "$root/smoke" ]] || exit 2
 common=(--arch untied --loops 4 --final-sweep-only)
 if [[ $mode != pilot ]]; then
-    T=${3:?horizon}; case "$mode:$T" in 3:15|3:25|5:15|5:25) ;; *) exit 2;; esac
+    T=${3:?horizon}; case "$mode:$T" in 3:15|3:25|5:15|5:25|both:15|both:25) ;; *) exit 2;; esac
+    counters=("$mode"); if [[ $mode == both ]]; then counters=(3 5); fi
     # Surface live progress in addition to the queue heartbeat and final archives.
     (while sleep 45; do
         python - "$root/main" <<'PY'
@@ -21,7 +22,7 @@ print('PROGRESS',sum(steps),sorted(steps),flush=True)
 PY
     done) &
     beat=$!; trap 'kill "$beat" 2>/dev/null || true' EXIT
-    python -u -m looped.run_queue "$root/main" --counters "$mode" --lengths "$T" "${common[@]}" \
+    python -u -m looped.run_queue "$root/main" --spread --counters "${counters[@]}" --lengths "$T" "${common[@]}" \
         --seeds 42-51 --per-gpu "${4:-3}" --extra --self-train --stage-eval 1024 --log-every 100 || {
             for f in "$root"/main/*/stdout.log; do if grep -q Traceback "$f"; then tail -15 "$f"; break; fi; done
             exit 1
